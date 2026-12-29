@@ -1,10 +1,10 @@
 use std::fmt::Write;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use std::{fs, io};
 
 use ai_file_search_indexer::{
-    FileIndexStore, FileIndexWriter, IndexWriterGuard, IndexedFile, MemoryIndexStore,
+    BinaryIndex, FileIndexStore, FileIndexWriter, IndexWriterGuard, IndexedFile, MemoryIndexStore,
     RefreshSummary, ScanOptions, Scanner,
 };
 
@@ -34,6 +34,7 @@ pub fn run(args: impl IntoIterator<Item = impl AsRef<str>>) -> CliResult {
             &parsed.positionals[0],
             &parsed.positionals[1],
             parsed.scan_options(),
+            parsed.binary,
         ),
         Some("refresh") if parsed.positionals.len() == 2 && !parsed.json => refresh(
             &parsed.positionals[0],
@@ -77,6 +78,7 @@ struct ParsedArgs {
     command: Option<String>,
     positionals: Vec<String>,
     excluded_names: Vec<String>,
+    binary: bool,
     json: bool,
 }
 
@@ -92,11 +94,15 @@ impl ParsedArgs {
             match args[index].as_str() {
                 "--exclude-name" => {
                     let name = args.get(index + 1).ok_or(())?;
-                    if name.is_empty() {
+                    if name.is_empty() || name == "--binary" {
                         return Err(());
                     }
                     parsed.excluded_names.push(name.clone());
                     index += 2;
+                }
+                "--binary" if parsed.command.as_deref() == Some("index") && !parsed.binary => {
+                    parsed.binary = true;
+                    index += 1;
                 }
                 "--json" => {
                     parsed.json = true;
@@ -178,19 +184,26 @@ fn search(root: &str, query: &str, options: ScanOptions) -> CliResult {
     }
 }
 
-fn query(index_path: &str, query: &str, output_format: OutputFormat) -> CliResult {
-    let store = match FileIndexStore::open(Path::new(index_path)) {
-        Ok(store) => store,
-        Err(error) => {
-            return CliResult {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: format!("index open failed: {error}\n"),
-            };
-        }
-    };
+fn index_open_error(error: &io::Error) -> CliResult {
+    CliResult {
+        exit_code: 1,
+        stdout: String::new(),
+        stderr: format!("index open failed: {error}\n"),
+    }
+}
 
-    let results = store.search_by_name(query);
+fn query_files(path: &Path, query: &str) -> io::Result<Vec<IndexedFile>> {
+    match BinaryIndex::open(path)? {
+        Some(mut index) => index.search(query, usize::MAX),
+        None => Ok(FileIndexStore::open(path)?.search_by_name(query)),
+    }
+}
+
+fn query(index_path: &str, query: &str, output_format: OutputFormat) -> CliResult {
+    let results = match query_files(Path::new(index_path), query) {
+        Ok(results) => results,
+        Err(error) => return index_open_error(&error),
+    };
     let stdout = match output_format {
         OutputFormat::Text => format_path_results(&results),
         OutputFormat::Json => format_json_results(&results),
@@ -254,29 +267,23 @@ fn escape_json_string(value: &str) -> String {
     escaped
 }
 
+fn index_totals(path: &Path) -> io::Result<(usize, u64)> {
+    if let Some(index) = BinaryIndex::open(path)? {
+        return Ok((index.file_count(), index.total_size_bytes()));
+    }
+    let store = FileIndexStore::open(path)?;
+    Ok((store.file_count(), store.total_size_bytes()))
+}
+
 fn stats(index_path: &str, output_format: OutputFormat) -> CliResult {
-    let store = match FileIndexStore::open(Path::new(index_path)) {
-        Ok(store) => store,
-        Err(error) => {
-            return CliResult {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: format!("index open failed: {error}\n"),
-            };
-        }
+    let (files, total_bytes) = match index_totals(Path::new(index_path)) {
+        Ok(totals) => totals,
+        Err(error) => return index_open_error(&error),
     };
 
     let stdout = match output_format {
-        OutputFormat::Text => format!(
-            "files={}\ntotal_bytes={}\n",
-            store.file_count(),
-            store.total_size_bytes()
-        ),
-        OutputFormat::Json => format!(
-            "{{\"files\":{},\"total_bytes\":{}}}\n",
-            store.file_count(),
-            store.total_size_bytes()
-        ),
+        OutputFormat::Text => format!("files={files}\ntotal_bytes={total_bytes}\n"),
+        OutputFormat::Json => format!("{{\"files\":{files},\"total_bytes\":{total_bytes}}}\n"),
     };
 
     CliResult {
@@ -286,7 +293,7 @@ fn stats(index_path: &str, output_format: OutputFormat) -> CliResult {
     }
 }
 
-fn index(root: &str, index_path: &str, options: ScanOptions) -> CliResult {
+fn index(root: &str, index_path: &str, options: ScanOptions, binary: bool) -> CliResult {
     let mut guard = match IndexWriterGuard::acquire(Path::new(index_path)) {
         Ok(guard) => guard,
         Err(error) => {
@@ -320,6 +327,9 @@ fn index(root: &str, index_path: &str, options: ScanOptions) -> CliResult {
     let file_count = files.len();
 
     let mut store = FileIndexWriter::new(&mut guard);
+    if binary {
+        store.use_binary_format();
+    }
     store.set_root_path(&root);
     store.set_scan_policy(options);
     store.replace_all(files);
@@ -508,7 +518,7 @@ fn usage_error() -> CliResult {
     CliResult {
         exit_code: 2,
         stdout: String::new(),
-        stderr: "usage: ai-file-search <search <root> <query> [--exclude-name <name>...]|index <root> <index-file> [--exclude-name <name>...]|refresh <root> <index-file> [--exclude-name <name>...]|status <root> <index-file> [--exclude-name <name>...] [--json]|stats <index-file> [--json]|query <index-file> <query> [--json]|bench <root> <query> [--exclude-name <name>...]|fixture <root> <count>>\n".to_owned(),
+        stderr: "usage: ai-file-search <search <root> <query> [--exclude-name <name>...]|index <root> <index-file> [--exclude-name <name>...] [--binary]|refresh <root> <index-file> [--exclude-name <name>...]|status <root> <index-file> [--exclude-name <name>...] [--json]|stats <index-file> [--json]|query <index-file> <query> [--json]|bench <root> <query> [--exclude-name <name>...]|fixture <root> <count>>\n".to_owned(),
     }
 }
 

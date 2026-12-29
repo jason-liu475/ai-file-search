@@ -26,6 +26,37 @@ static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const PING: &str = r#"{"id":17,"method":"ping","params":{}}"#;
 
 #[tokio::test]
+async fn binary_tail_search_limit_stats_and_reindex_use_the_same_generation() {
+    let fixture = Fixture::new();
+    fixture.large_index();
+    {
+        let mut guard = IndexWriterGuard::acquire(&fixture.index).unwrap();
+        let mut writer = FileIndexWriter::open(&mut guard).unwrap();
+        writer.use_binary_format();
+        writer.save().unwrap();
+    }
+    let mut child = fixture.spawn(None);
+    let tail = fixture
+        .rpc("search", json!({"query":"BLOCKED-08191", "limit":1}))
+        .await;
+    assert_eq!(tail["files"][0]["size_bytes"], 1);
+    let empty = fixture
+        .rpc("search", json!({"query":"blocked","limit":0}))
+        .await;
+    assert_eq!(empty["files"], json!([]));
+    assert_eq!(fixture.rpc("stats", json!({})).await["files"], 8192);
+    fs::write(fixture.path.join("root/cached-new"), "new").unwrap();
+    assert_eq!(fixture.rpc("reindex", json!({})).await["removed"], 8192);
+    fixture.assert_cached_files(&[("cached-new", 3)]).await;
+    assert!(
+        ai_file_search_indexer::BinaryIndex::open(&fixture.index)
+            .unwrap()
+            .is_some()
+    );
+    fixture.shutdown(&mut child).await;
+}
+
+#[tokio::test]
 async fn managed_manual_refresh_and_reindex_replace_cached_reads() {
     let fixture = Fixture::new();
     let root = fixture.path.join("root");

@@ -441,13 +441,13 @@ fn validate_index_root_metadata(
     index_path: &Path,
     auto_refresh: bool,
 ) -> Result<Option<AutoScope>, CliResult> {
-    let store = FileIndexStore::open(index_path).map_err(|error| CliResult {
+    let (root, policy) = FileIndexStore::read_scope(index_path).map_err(|error| CliResult {
         exit_code: 1,
         stdout: String::new(),
         stderr: format!("index open failed: {error}\n"),
     })?;
 
-    let root = store.root_path().ok_or_else(|| CliResult {
+    let root = root.ok_or_else(|| CliResult {
         exit_code: 1,
         stdout: String::new(),
         stderr: "index root metadata missing: run ai-file-search index <root> <index-file>\n"
@@ -457,7 +457,7 @@ fn validate_index_root_metadata(
         return Ok(None);
     }
 
-    let Some(policy) = store.scan_policy() else {
+    let Some(policy) = policy else {
         return Err(CliResult {
             exit_code: 1,
             stdout: String::new(),
@@ -483,10 +483,7 @@ fn validate_index_root_metadata(
             stderr: "index root is not a directory\n".to_owned(),
         });
     }
-    Ok(Some(AutoScope {
-        root,
-        policy: policy.clone(),
-    }))
+    Ok(Some(AutoScope { root, policy }))
 }
 
 fn service_running_result(state: &ServiceState) -> CliResult {
@@ -1332,17 +1329,21 @@ fn scan_options(params: &serde_json::Value) -> Result<Option<ScanOptions>, &'sta
         .map(Some)
 }
 
+fn search_limit(request: &Request) -> usize {
+    request
+        .params
+        .get("limit")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|limit| usize::try_from(limit).ok())
+        .unwrap_or(20)
+}
+
 fn search<'a>(
     matches: impl Iterator<Item = &'a IndexedFile>,
     request: &Request,
     complete: bool,
 ) -> Option<Response> {
-    let limit = request
-        .params
-        .get("limit")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|limit| usize::try_from(limit).ok())
-        .unwrap_or(20);
+    let limit = search_limit(request);
 
     let files = matches
         .take(limit)

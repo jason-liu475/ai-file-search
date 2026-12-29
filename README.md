@@ -14,7 +14,7 @@ The project starts with a Rust core and a CLI prototype before adding the deskto
 
 ## Current Status
 
-Implemented prototype slices include the Rust core/scanner, in-memory and streaming text-file stores, persisted scan exclusions, guarded index writers, safe snapshot publication, borrowed ordered metadata comparison, CLI commands, metadata JSON-RPC over stdio/local IPC, manual refresh/reindex/index status, and user-level service start/status/stop with bounded managed connections, instance ownership, and atomic advisory state.
+Implemented prototype slices include the Rust core/scanner, in-memory, text and binary block stores, persisted scan exclusions, guarded index writers, safe snapshot publication, borrowed ordered metadata comparison, CLI commands, metadata JSON-RPC over stdio/local IPC, manual refresh/reindex/index status, and user-level service start/status/stop with bounded managed connections, instance ownership, and atomic advisory state.
 
 The CLI and local daemon are usable for experiments. They are not yet a production desktop app or an authenticated AI data-access boundary.
 
@@ -41,6 +41,16 @@ Build a persistent index file:
 ```bash
 cargo run -p ai-file-search-cli -- index ./tmp-fixture ./tmp-index.txt
 ```
+
+For large indices, use the opt-in [binary block format](docs/binary-index.md). Stop the owning service first. Build a new file with the same root and exclusions to keep the old snapshot available for rollback:
+
+```bash
+cargo run --release -p ai-file-search-cli -- index ./tmp-fixture ./tmp-index.aifs --binary
+cargo run --release -p ai-file-search-cli -- query ./tmp-index.aifs file-000042 --json
+cargo run --release -p ai-file-search-daemon -- service start ./tmp-index.aifs
+```
+
+Readers and refresh operations detect the format from the file. Only an explicit `index` rebuild chooses a format. Omitting `--binary` when rebuilding creates text v1. Use the new binaries for v2 files.
 
 Skip noisy directories by exact directory name while scanning:
 
@@ -140,7 +150,7 @@ cargo run -p ai-file-search-cli -- search ./tmp-fixture file-000042
 
 ```text
 ai-file-search search <root> <query> [--exclude-name <name>...]
-ai-file-search index <root> <index-file> [--exclude-name <name>...]
+ai-file-search index <root> <index-file> [--exclude-name <name>...] [--binary]
 ai-file-search refresh <root> <index-file> [--exclude-name <name>...]
 ai-file-search status <root> <index-file> [--exclude-name <name>...] [--json]
 ai-file-search stats <index-file> [--json]
@@ -209,25 +219,27 @@ Managed `ping` adds `result.service` with PID, index path, endpoint, configured 
 
 ## Managed Read Performance
 
-- Recent reads reuse a sorted snapshot up to an estimated 16 MiB of heap. After 15 seconds without a query it is dropped at the next service-loop opportunity. Scans release it first. Each read checks index metadata for ordinary external changes. This does not support noncooperating writers.
+- Binary v2 reads the directory for stats and startup, then reads verified filter pages and candidate blocks on demand. The service retains at most 8 MiB of filter pages and a first block of up to 64 KiB, plus the block directory and scan settings. Both formats release cached reads before scans and after 15 idle seconds at the next loop opportunity.
+- Text v1 reads reuse a sorted snapshot up to an estimated 16 MiB of heap. After 15 seconds without a query it is dropped at the next service-loop opportunity. Scans release it first. Each read checks index metadata for ordinary external changes. This does not support noncooperating writers.
 - Above the budget, retain global totals, up to 1,024 leading records (256 KiB of paths), and a 256 KiB table of three-byte filename fragments. A missing fragment proves no match. The ordered prefix can answer only a complete requested page. All other searches load the full index. Short queries and common fragments may require that fallback.
-- The budget limits retained data, not peak process memory. First reads still parse the text index. The benchmark uses an isolated managed process and checks response counts. Use `real` instead of `metadata` to create actual files and measure no-change scans and explicit saves.
+- The budget limits retained data, not peak process memory. The [format notes and local measurements](docs/binary-index.md) include directory layout, trade-offs and benchmark reproduction. Use `metadata` and `binary` for synthetic indices, or `real` and `binary-real` for actual file trees.
 
 ```powershell
 cargo build --release --workspace --locked --bins --examples
 $env:AIFS_BENCH_TAIL = '1'
-.\target\release\examples\managed_bench.exe .\target\release\ai-file-search-daemon.exe 100000 40 metadata
+$env:AIFS_BENCH_MIX = '1'
+.\target\release\examples\managed_bench.exe .\target\release\ai-file-search-daemon.exe 1000000 40 binary
 ```
 
 ## MVP Limitations
 
-- The persistent store is a simple versioned text file, not SQLite, Tantivy, or an external database.
+- Both formats use a single local snapshot; binary v2 is opt-in. Sparse and short matches may still require many blocks. Full refresh writes a complete snapshot.
 - Search is file-name substring search only.
 - File watching and true incremental updates are not implemented yet; `index_status` and `refresh` currently perform full rescans.
 - `index_status` is a full scan. Calling it and then `refresh` performs two scans. Use `refresh_status` for the latest automatic outcome.
 - Legacy scan policy is unknown until an explicit rebuild. Older readers can query new metadata, but older writers drop policy records; do not mix old and new writers. Malformed or unsupported policy metadata is rejected without changing the file.
 - Full scans and parsed indices still use O(N) metadata memory. Loading reuses one line buffer, save streams borrowed records, and CLI/RPC refresh comparison merges ordered borrowed records without cloning the saved snapshot or constructing extra path maps. Parsed metadata, candidate scan records and the longest input record still contribute to peak memory. Actual process-memory, latency and cross-platform performance budgets have not been validated.
-- `stats` avoids a filesystem rescan but still loads the saved index on a cold read or outside the managed service.
+- `stats` reads the binary directory without decoding records. Text snapshots require a full parse on a cold read or outside the managed service.
 - Writer locking resolves existing index paths and canonical parents of new paths, including supported relative/absolute and parent-symlink aliases. Hard-link index aliases, older/noncooperating writers, network-filesystem guarantees, and hostile directories are unsupported. Keep index/state/endpoint files in a trusted user-controlled directory; a cooperative lock is not authorization.
 - New Unix lock/publication files request mode `0600`; Windows files inherit the destination directory ACL. No custom Windows file ACL or preservation of an old file-specific ACL is promised. Native Windows/Linux/macOS tests cover normal publication, writer contention and concurrent readers; physical power-loss durability is not tested.
 - OS service installation, start-on-login, per-application authentication and read-only AI-client authorization are not implemented yet. Endpoint ACLs/private directories separate ordinary OS users; arbitrary code running as the same user and privileged administrators are outside that boundary. Keep index/state directories trusted.

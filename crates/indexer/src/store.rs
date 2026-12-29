@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ai_file_search_core::PathId;
 
+use crate::binary::{self, BinaryIndex};
 use crate::writer_lock::publication_prefix;
 use crate::{IndexWriterGuard, IndexedFile, ScanOptions};
 
@@ -198,13 +199,17 @@ impl IndexedFile {
 }
 
 fn name_filter(query: &str) -> impl Fn(&&IndexedFile) -> bool + use<> {
+    let matches = name_predicate(query);
+    move |file| matches(file.file_name())
+}
+
+pub(crate) fn name_predicate(query: &str) -> impl Fn(&str) -> bool + use<> {
     let query = query.to_lowercase();
     let ascii = query.is_ascii();
-    move |file| {
+    move |name| {
         let Some((&first, rest)) = query.as_bytes().split_first() else {
             return true;
         };
-        let name = file.file_name();
         if !name.is_ascii() {
             // Lowercasing can expand or depend on context, even for an ASCII query.
             return name.to_lowercase().contains(&query);
@@ -301,6 +306,7 @@ fn tree_bytes<T>(len: usize) -> usize {
 #[derive(Clone, Debug)]
 pub struct FileIndexStore {
     path: PathBuf,
+    binary: bool,
     files: SnapshotFiles,
     root_path: Option<PathBuf>,
     scan_policy: Option<ScanOptions>,
@@ -312,6 +318,7 @@ impl FileIndexStore {
     pub fn new(path: &Path) -> Self {
         Self {
             path: path.to_owned(),
+            binary: false,
             files: SnapshotFiles::Ordered(Vec::new()),
             root_path: None,
             scan_policy: None,
@@ -331,7 +338,32 @@ impl FileIndexStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::new(path)),
             Err(error) => return Err(error),
         };
-        Self::from_reader(path, BufReader::new(file))
+        let mut reader = BufReader::new(file);
+        if binary::detect(reader.fill_buf()?)? {
+            let mut index = BinaryIndex::from_file(reader.into_inner())?;
+            let files = index.read_all()?;
+            let (root_path, scan_policy) = index.into_scope();
+            return Ok(Self {
+                path: path.to_owned(),
+                binary: true,
+                files: SnapshotFiles::Ordered(files),
+                root_path,
+                scan_policy,
+            });
+        }
+        Self::from_reader(path, reader)
+    }
+
+    /// Reads scan settings without materializing the records of a binary index.
+    ///
+    /// # Errors
+    /// Returns the same metadata errors as opening the corresponding index.
+    pub fn read_scope(path: &Path) -> io::Result<(Option<PathBuf>, Option<ScanOptions>)> {
+        if let Some(index) = BinaryIndex::open(path)? {
+            return Ok(index.into_scope());
+        }
+        let store = Self::open(path)?;
+        Ok((store.root_path, store.scan_policy))
     }
 
     fn from_reader(path: &Path, mut reader: impl BufRead) -> io::Result<Self> {
@@ -401,6 +433,7 @@ impl FileIndexStore {
 
         Ok(Self {
             path: path.to_owned(),
+            binary: false,
             files: SnapshotFiles::Ordered(ordered_files(files)),
             root_path,
             scan_policy: policy_seen.then_some(policy_options),
@@ -589,6 +622,11 @@ impl<'a> FileIndexWriter<'a> {
         self.store.scan_policy = Some(options);
     }
 
+    /// Selects the opt-in binary format. Reopened writers preserve it on refresh.
+    pub fn use_binary_format(&mut self) {
+        self.store.binary = true;
+    }
+
     /// Streams, flushes, syncs, and closes a unique adjacent temporary snapshot
     /// before replacing the destination. No old-index unlink fallback is used.
     ///
@@ -611,32 +649,36 @@ impl<'a> FileIndexWriter<'a> {
         {
             // This scope closes all handles before failure cleanup on Windows.
             let mut output = BufWriter::new(file);
-            writeln!(output, "{INDEX_HEADER}")?;
             #[cfg(test)]
             control.check(PublicationStage::Write)?;
-            if let Some(root_path) = &self.store.root_path {
-                write_metadata_record(&mut output, "root", &root_path.to_string_lossy())?;
-            }
-            if let Some(policy) = &self.store.scan_policy {
-                write_metadata_record(&mut output, "scan_policy", "1")?;
-                for name in policy.excluded_names() {
-                    write_metadata_record(&mut output, "exclude_name", name)?;
+            if self.store.binary {
+                binary::write(&self.store, &mut output)?;
+            } else {
+                writeln!(output, "{INDEX_HEADER}")?;
+                if let Some(root_path) = &self.store.root_path {
+                    write_metadata_record(&mut output, "root", &root_path.to_string_lossy())?;
                 }
-            }
-            for file in self.store.iter_files() {
-                // v1 stores unescaped paths and reads CRLF as a single delimiter.
-                let path = file.relative_path.as_normalized();
-                if path.contains('\n') || path.ends_with('\r') {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "file path cannot be represented in a v1 index",
-                    ));
+                if let Some(policy) = &self.store.scan_policy {
+                    write_metadata_record(&mut output, "scan_policy", "1")?;
+                    for name in policy.excluded_names() {
+                        write_metadata_record(&mut output, "exclude_name", name)?;
+                    }
                 }
-                writeln!(
-                    output,
-                    "{}\t{}\t{}",
-                    file.size_bytes, file.modified_unix_seconds, path
-                )?;
+                for file in self.store.iter_files() {
+                    // v1 stores unescaped paths and reads CRLF as a single delimiter.
+                    let path = file.relative_path.as_normalized();
+                    if path.contains('\n') || path.ends_with('\r') {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "file path cannot be represented in a v1 index",
+                        ));
+                    }
+                    writeln!(
+                        output,
+                        "{}\t{}\t{}",
+                        file.size_bytes, file.modified_unix_seconds, path
+                    )?;
+                }
             }
             #[cfg(test)]
             control.check(PublicationStage::Flush)?;

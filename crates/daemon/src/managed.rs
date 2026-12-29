@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use ai_file_search_indexer::{
-    FileIndexStore, FileIndexWriter, IndexWriterGuard, MemoryIndexStore, RefreshSummary,
-    ScanOptions,
+    BinaryIndex, FileIndexStore, FileIndexWriter, IndexWriterGuard, MemoryIndexStore,
+    RefreshSummary, ScanOptions,
 };
 use ai_file_search_protocol::{Request, Response};
 use serde_json::json;
@@ -160,6 +160,7 @@ impl NameWindows {
 }
 
 enum Snapshot {
+    Binary(BinaryIndex),
     Full {
         store: FileIndexStore,
         total: Option<u64>,
@@ -173,6 +174,16 @@ enum Snapshot {
 }
 
 impl Snapshot {
+    fn open(path: &Path) -> io::Result<Self> {
+        match BinaryIndex::open(path)? {
+            Some(index) => Ok(Self::Binary(index)),
+            None => Ok(Self::Full {
+                store: FileIndexStore::open(path)?,
+                total: None,
+            }),
+        }
+    }
+
     fn compact(self, budget: usize) -> Self {
         let Self::Full { store, total } = self else {
             return self;
@@ -201,6 +212,18 @@ impl Snapshot {
 
     fn answer(&mut self, request: &Request, query: Option<&str>) -> Option<Response> {
         let (count, total) = match self {
+            Self::Binary(index) => {
+                if let Some(query) = query {
+                    return match index.search(query, super::search_limit(request)) {
+                        Ok(files) => search(files.iter(), request, true),
+                        Err(error) => Some(Response::error(
+                            request.id,
+                            format!("index read failed: {error}"),
+                        )),
+                    };
+                }
+                (index.file_count(), index.total_size_bytes())
+            }
             Self::Full { store, total } => {
                 if let Some(query) = query {
                     return search(store.matching_files(query), request, true);
@@ -275,6 +298,9 @@ impl QueryCache {
             {
                 entry.expires = Instant::now() + QUERY_IDLE;
                 if let Some(response) = entry.snapshot.answer(request, query) {
+                    if response.error.is_some() {
+                        cache.clear();
+                    }
                     return response;
                 }
                 // Keep the compact data across full reads of the same generation.
@@ -296,15 +322,15 @@ impl QueryCache {
         query: Option<&str>,
         admission: Option<(&mut Self, Stamp)>,
     ) -> Response {
-        let store = match FileIndexStore::open(path) {
-            Ok(store) => store,
+        let mut snapshot = match Snapshot::open(path) {
+            Ok(snapshot) => snapshot,
             Err(error) => {
                 return Response::error(request.id, format!("index open failed: {error}"));
             }
         };
-        let mut snapshot = Snapshot::Full { store, total: None };
         let response = snapshot.answer(request, query).expect("complete snapshot");
         if let Some((cache, stamp)) = admission
+            && response.error.is_none()
             && Stamp::read(path).as_ref() == Some(&stamp)
         {
             cache.0 = Some(CachedSnapshot {
@@ -368,6 +394,46 @@ mod tests {
             .next_connection(guard, &[], ready(Ok(())))
             .await
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn binary_automatic_refresh_invalidates_warm_pages_and_preserves_format() {
+        let (fixture, mut guard, mut state) = Fixture::setup("binary");
+        let root = fixture.0.join("root");
+        {
+            let mut writer = FileIndexWriter::open(&mut guard).unwrap();
+            writer.use_binary_format();
+            writer.save().unwrap();
+        }
+        assert_eq!(
+            rpc(&mut state, &mut guard, "stats").result.unwrap()["files"],
+            0
+        );
+        assert!(matches!(
+            state.cache.0.as_ref().unwrap().snapshot,
+            Snapshot::Binary(_)
+        ));
+        fs::create_dir(root.join("private")).unwrap();
+        fs::write(root.join("private/hidden"), "hidden").unwrap();
+        fs::write(root.join("visible"), "ok").unwrap();
+        tick(&mut state, &mut guard, 30).await;
+        assert_eq!(state.scheduler.status()["outcome"], "updated");
+        assert!(BinaryIndex::open(guard.index_path()).unwrap().is_some());
+        assert_eq!(
+            rpc(&mut state, &mut guard, "stats").result.unwrap(),
+            json!({"files":1,"total_bytes":2})
+        );
+        let response = rpc(&mut state, &mut guard, "search").result.unwrap();
+        assert_eq!(response["files"][0]["path"], "visible");
+        fs::remove_file(root.join("visible")).unwrap();
+        assert!(rpc(&mut state, &mut guard, "refresh").error.is_none());
+        assert_eq!(
+            rpc(&mut state, &mut guard, "stats").result.unwrap()["files"],
+            0
+        );
+        assert!(BinaryIndex::open(guard.index_path()).unwrap().is_some());
+        tick(&mut state, &mut guard, 16).await;
+        assert!(state.cache.0.is_none());
     }
 
     #[tokio::test(start_paused = true)]

@@ -1,8 +1,11 @@
 use std::fs;
 use std::path::Path;
+use std::process::{Command, Output};
 
 use ai_file_search_cli::run;
 use ai_file_search_indexer::FileIndexStore;
+
+const USAGE: &str = "usage: ai-file-search <search <root> <query> [--exclude-name <name>...]|index <root> <index-file> [--exclude-name <name>...] [--binary]|refresh <root> <index-file> [--exclude-name <name>...]|status <root> <index-file> [--exclude-name <name>...] [--json]|stats <index-file> [--json]|query <index-file> <query> [--json]|bench <root> <query> [--exclude-name <name>...]|fixture <root> <count>>\n";
 
 #[test]
 fn search_command_prints_matching_relative_paths() {
@@ -30,10 +33,7 @@ fn missing_arguments_return_usage_error() {
 
     assert_eq!(result.exit_code, 2);
     assert_eq!(result.stdout, "");
-    assert_eq!(
-        result.stderr,
-        "usage: ai-file-search <search <root> <query> [--exclude-name <name>...]|index <root> <index-file> [--exclude-name <name>...]|refresh <root> <index-file> [--exclude-name <name>...]|status <root> <index-file> [--exclude-name <name>...] [--json]|stats <index-file> [--json]|query <index-file> <query> [--json]|bench <root> <query> [--exclude-name <name>...]|fixture <root> <count>>\n"
-    );
+    assert_eq!(result.stderr, USAGE);
 }
 
 #[test]
@@ -115,10 +115,134 @@ fn exclude_name_requires_a_value() {
 
     assert_eq!(result.exit_code, 2);
     assert_eq!(result.stdout, "");
+    assert_eq!(result.stderr, USAGE);
+}
+
+#[test]
+fn binary_index_preserves_exclusions_and_format_across_refresh() {
+    let fixture = TestDir::new("binary_refresh");
+    fixture.write_file("data/docs/report.txt", "report");
+    fixture.write_file("data/old.txt", "old");
+    fixture.write_file("data/cache/ignored.txt", "cache");
+    fixture.write_file("data/private/secret.txt", "secret");
+    let index_path = fixture.path().join("index.txt");
     assert_eq!(
-        result.stderr,
-        "usage: ai-file-search <search <root> <query> [--exclude-name <name>...]|index <root> <index-file> [--exclude-name <name>...]|refresh <root> <index-file> [--exclude-name <name>...]|status <root> <index-file> [--exclude-name <name>...] [--json]|stats <index-file> [--json]|query <index-file> <query> [--json]|bench <root> <query> [--exclude-name <name>...]|fixture <root> <count>>\n"
+        fixture.stdout(&[
+            "index",
+            "data",
+            "index.txt",
+            "--exclude-name",
+            "private",
+            "--binary",
+            "--exclude-name",
+            "cache",
+        ]),
+        "indexed 2 files\n"
     );
+    let original = fs::read(&index_path).unwrap();
+    assert!(original.starts_with(b"AIFSBIN2"));
+
+    fixture.remove_file("data/old.txt");
+    fixture.write_file("data/new.txt", "plan");
+    fixture.write_file("data/private/another.txt", "private");
+    assert_eq!(
+        fixture.stdout(&["query", "index.txt", ".txt"]),
+        "docs/report.txt\nold.txt\n"
+    );
+    assert_eq!(
+        fixture.stdout(&["stats", "index.txt", "--json"]),
+        "{\"files\":2,\"total_bytes\":9}\n"
+    );
+    assert_eq!(
+        fixture.stdout(&["status", "data", "index.txt", "--json"]),
+        "{\"scanned_files\":2,\"added\":1,\"updated\":0,\"removed\":1,\"unchanged\":1}\n"
+    );
+    assert_eq!(fs::read(&index_path).unwrap(), original);
+
+    assert_eq!(
+        fixture.stdout(&["refresh", "data", "index.txt"]),
+        "refreshed 2 files\nadded=1\nupdated=0\nremoved=1\nunchanged=1\n"
+    );
+    assert!(fs::read(&index_path).unwrap().starts_with(b"AIFSBIN2"));
+    assert_eq!(
+        fixture.stdout(&["query", "index.txt", ".txt"]),
+        "docs/report.txt\nnew.txt\n"
+    );
+    assert_eq!(
+        fixture.stdout(&["stats", "index.txt"]),
+        "files=2\ntotal_bytes=10\n"
+    );
+    assert_eq!(
+        fixture.stdout(&["status", "data", "index.txt"]),
+        "scanned 2 files\nadded=0\nupdated=0\nremoved=0\nunchanged=2\n"
+    );
+}
+
+#[test]
+fn binary_query_json_matches_v1_including_metadata() {
+    let fixture = TestDir::new("binary_json");
+    fixture.write_file("data/report.txt", "first");
+    fixture.write_file("data/docs/report.pdf", "second");
+    fixture.write_file("data/other.txt", "other");
+    fixture.stdout(&["index", "data", "v1"]);
+    fixture.stdout(&["index", "data", "v2", "--binary"]);
+    assert!(
+        fs::read(fixture.path().join("v2"))
+            .unwrap()
+            .starts_with(b"AIFSBIN2")
+    );
+    assert_eq!(
+        fixture.stdout(&["query", "v2", "report", "--json"]),
+        fixture.stdout(&["query", "v1", "report", "--json"])
+    );
+}
+
+#[test]
+fn binary_probe_distinguishes_missing_and_truncated_indexes() {
+    let fixture = TestDir::new("binary_probe");
+    assert_eq!(fixture.stdout(&["query", "missing", "report"]), "");
+    assert_eq!(
+        fixture.stdout(&["stats", "missing"]),
+        "files=0\ntotal_bytes=0\n"
+    );
+
+    fixture.write_file("broken", "AIFSBIN2");
+    for args in [&["query", "broken", "report"][..], &["stats", "broken"]] {
+        let output = fixture.command(args);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            output.stderr.starts_with(b"index open failed: "),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn binary_flag_rejects_invalid_combinations_before_writing() {
+    let fixture = TestDir::new("binary_usage");
+    fixture.write_file("data/file.txt", "file");
+    let cases: &[&[&str]] = &[
+        &["index", "data", "idx", "--binary", "--binary"],
+        &["index", "data", "idx", "--binary", "--json"],
+        &["index", "data", "idx", "--binary=true"],
+        &["index", "data", "idx", "--binary", "--exclude-name"],
+        &["index", "data", "idx", "--exclude-name", "--binary"],
+        &["search", "data", "file", "--binary"],
+        &["refresh", "data", "idx", "--binary"],
+        &["status", "data", "idx", "--binary"],
+        &["query", "idx", "file", "--binary"],
+        &["stats", "idx", "--binary"],
+        &["bench", "data", "file", "--binary"],
+        &["fixture", "data", "1", "--binary"],
+    ];
+    for args in cases {
+        let output = fixture.command(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(output.stderr, USAGE.as_bytes(), "{args:?}");
+    }
+    assert!(!fixture.path().join("idx").exists());
 }
 
 #[test]
@@ -197,10 +321,7 @@ fn json_flag_is_rejected_for_commands_without_machine_output() {
 
     assert_eq!(result.exit_code, 2);
     assert_eq!(result.stdout, "");
-    assert_eq!(
-        result.stderr,
-        "usage: ai-file-search <search <root> <query> [--exclude-name <name>...]|index <root> <index-file> [--exclude-name <name>...]|refresh <root> <index-file> [--exclude-name <name>...]|status <root> <index-file> [--exclude-name <name>...] [--json]|stats <index-file> [--json]|query <index-file> <query> [--json]|bench <root> <query> [--exclude-name <name>...]|fixture <root> <count>>\n"
-    );
+    assert_eq!(result.stderr, USAGE);
 }
 
 #[test]
@@ -467,6 +588,21 @@ impl TestDir {
 
     fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn command(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_ai-file-search-cli"))
+            .current_dir(self.path())
+            .args(args)
+            .output()
+            .expect("CLI subprocess should run")
+    }
+
+    fn stdout(&self, args: &[&str]) -> String {
+        let output = self.command(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
     }
 
     fn write_file(&self, relative_path: &str, contents: &str) {

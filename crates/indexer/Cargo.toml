@@ -11,4 +11,5 @@ workspace = true
 
 [dependencies]
 ai-file-search-core = { path = "../core" }
+crc32fast = "=1.5.0"
 

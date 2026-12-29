@@ -20,10 +20,13 @@ fn service_state_round_trips_as_json() {
         index_path: index_path.clone(),
         started_unix_seconds: 1_782_281_286,
         auto_refresh_seconds: Some(300),
+        watch: false,
         instance_id: None,
     };
 
     write_state(&state_path, &state).expect("state should write");
+    let json = fs::read_to_string(&state_path).unwrap();
+    assert!(!json.contains("\"watch\""));
 
     let loaded = read_state(&state_path).expect("state should read");
     assert_eq!(loaded, Some(state));
@@ -44,6 +47,7 @@ fn legacy_service_state_defaults_auto_refresh_to_none() {
         .expect("legacy state should exist");
 
     assert_eq!(state.auto_refresh_seconds, None);
+    assert!(!state.watch);
     assert_eq!(state.instance_id, None);
 }
 
@@ -97,6 +101,7 @@ fn service_status_renders_running_text() {
         index_path: PathBuf::from("C:/tmp/index.txt"),
         started_unix_seconds: 1_782_281_286,
         auto_refresh_seconds: Some(300),
+        watch: false,
         instance_id: None,
     };
 
@@ -114,6 +119,7 @@ fn service_status_text_omits_auto_refresh_when_disabled() {
         index_path: PathBuf::from("C:/tmp/index.txt"),
         started_unix_seconds: 1_782_281_286,
         auto_refresh_seconds: None,
+        watch: false,
         instance_id: None,
     };
 
@@ -128,10 +134,13 @@ fn service_status_json_omits_auto_refresh_when_disabled() {
         index_path: PathBuf::from("C:/tmp/index.txt"),
         started_unix_seconds: 1_782_281_286,
         auto_refresh_seconds: None,
+        watch: false,
         instance_id: None,
     };
 
-    assert!(!render_status_json(&ServiceStatus::Running(state)).contains("auto_refresh_seconds"));
+    let status = render_status_json(&ServiceStatus::Running(state));
+    assert!(!status.contains("auto_refresh_seconds"));
+    assert!(!status.contains("\"watch\""));
 }
 
 #[test]
@@ -142,6 +151,7 @@ fn service_status_json_includes_auto_refresh_when_enabled() {
         index_path: PathBuf::from("C:/tmp/index.txt"),
         started_unix_seconds: 1_782_281_286,
         auto_refresh_seconds: Some(300),
+        watch: false,
         instance_id: None,
     };
 
@@ -339,6 +349,9 @@ fn match_removal_checks_every_state_field() {
     variants.push(state);
     let mut state = expected.clone();
     state.auto_refresh_seconds = None;
+    variants.push(state);
+    let mut state = expected.clone();
+    state.watch = true;
     variants.push(state);
 
     for replacement in variants {
@@ -681,6 +694,7 @@ fn sample_state() -> ServiceState {
         index_path: PathBuf::from("index.txt"),
         started_unix_seconds: 1,
         auto_refresh_seconds: Some(300),
+        watch: false,
         instance_id: None,
     }
 }

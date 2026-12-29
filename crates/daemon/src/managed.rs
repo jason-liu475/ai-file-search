@@ -13,6 +13,7 @@ use serde_json::json;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
+use super::watch::{Batch, Outcome, Subscription, Watch};
 use super::{
     HandlerOutcome, ScanMethod, ServiceState, dispatch, identity_matches, publish_comparison,
     scan_and_compare, scan_index, scheduler::Scheduler, search, service_identity,
@@ -29,7 +30,7 @@ pub(super) struct AutoScope {
 }
 
 impl AutoScope {
-    fn refresh(
+    pub(super) fn refresh(
         &self,
         guard: &mut IndexWriterGuard,
         artifacts: &[PathBuf],
@@ -64,17 +65,20 @@ struct Worker {
     guard: IndexWriterGuard,
     artifacts: Vec<PathBuf>,
     scope: Option<AutoScope>,
+    subscription: Option<Subscription>,
     #[cfg(test)]
     before_job: Option<Box<dyn FnOnce() + Send>>,
 }
 
 enum Job {
     Manual(ScanMethod, Request),
+    Watch(Batch),
     Automatic,
 }
 
 enum Completion {
     Manual(ScanMethod, Response),
+    Watch(Option<Outcome>),
     Automatic(Result<(usize, RefreshSummary), String>),
 }
 
@@ -85,6 +89,14 @@ impl Worker {
             hook();
         }
         match job {
+            Job::Watch(batch) => {
+                Completion::Watch(self.subscription.as_mut().expect("registered watch").run(
+                    batch,
+                    self.scope.as_ref().expect("watch scope"),
+                    &mut self.guard,
+                    &self.artifacts,
+                ))
+            }
             Job::Manual(method, request) => {
                 let path = self.guard.index_path().to_owned();
                 let response = method.run(&path, &request, Some(&mut self.guard), &self.artifacts);
@@ -104,6 +116,7 @@ impl Worker {
 pub(super) struct ManagedSession {
     pub scheduler: Scheduler,
     pub cache: QueryCache,
+    watch: Option<Watch>,
     worker: Arc<Mutex<Option<Worker>>>,
     running: JoinSet<Option<Completion>>,
 }
@@ -115,20 +128,34 @@ impl ManagedSession {
         seconds: Option<u64>,
         scope: Option<AutoScope>,
     ) -> Self {
-        debug_assert_eq!(seconds.is_some(), scope.is_some());
+        debug_assert!(seconds.is_none() || scope.is_some());
         let worker = Worker {
             guard,
             artifacts,
             scope,
+            subscription: None,
             #[cfg(test)]
             before_job: None,
         };
         Self {
             scheduler: Scheduler::new(seconds),
             cache: QueryCache::default(),
+            watch: None,
             worker: Arc::new(Mutex::new(Some(worker))),
             running: JoinSet::new(),
         }
+    }
+
+    pub fn enable_watch(&mut self, (watch, subscription): (Watch, Subscription)) {
+        let mut slot = self.worker.lock().expect("worker lock");
+        slot.as_mut().expect("worker installed").subscription = Some(subscription);
+        self.watch = Some(watch);
+    }
+
+    pub fn watch_status(&self) -> serde_json::Value {
+        self.watch
+            .as_ref()
+            .map_or_else(|| json!({"enabled":false}), Watch::status)
     }
 
     #[cfg(test)]
@@ -190,6 +217,10 @@ impl ManagedSession {
                 self.start(Job::Automatic);
                 Ok(None)
             }
+            batch = Watch::wait(&mut self.watch), if idle => {
+                self.start(Job::Watch(batch));
+                Ok(None)
+            }
             () = self.cache.wait_expiry() => {
                 self.cache.clear();
                 Ok(None)
@@ -209,6 +240,17 @@ impl ManagedSession {
         result: Result<Option<Completion>, tokio::task::JoinError>,
     ) -> io::Result<Option<Response>> {
         match result?.expect("worker retained until session drop") {
+            Completion::Watch(outcome) => {
+                if self
+                    .watch
+                    .as_mut()
+                    .expect("enabled watch")
+                    .complete(outcome)
+                {
+                    self.cache.clear();
+                }
+                Ok(None)
+            }
             Completion::Manual(method, response) => {
                 // Keep warm reads during the scan, but invalidate before replying
                 // even on a failed final sync or an unchanged file stamp.

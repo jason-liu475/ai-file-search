@@ -785,6 +785,7 @@ impl Fixture {
                 .as_u64()
                 .expect("managed identity must include the actual child start time"),
             auto_refresh_seconds: interval,
+            watch: false,
             instance_id: Some(
                 identity["instance_id"]
                     .as_str()

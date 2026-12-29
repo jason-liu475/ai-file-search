@@ -358,7 +358,9 @@ impl BinaryIndex {
         self.journal.totals().map_or(self.total, |t| t.1)
     }
 
-    pub(crate) fn into_scope(self) -> (Option<PathBuf>, Option<ScanOptions>) {
+    /// Takes the persisted scope without materializing the file records.
+    #[must_use]
+    pub fn into_scope(self) -> (Option<PathBuf>, Option<ScanOptions>) {
         (self.root, self.policy)
     }
 

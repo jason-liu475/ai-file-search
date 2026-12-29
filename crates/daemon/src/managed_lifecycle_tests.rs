@@ -117,12 +117,14 @@ fn health_response_requires_structured_success_with_matching_id() {
 fn service_identity_checks_pid_index_endpoint_and_configuration() {
     let state = test_identity(Path::new("index.txt"));
     let identity = service_identity(&state);
+    assert!(identity.get("watch").is_none());
     assert!(identity_matches(&identity, &state));
     for (field, changed) in [
         ("pid", json!(state.pid + 1)),
         ("index_path", json!("other-index.txt")),
         ("endpoint", json!("other-endpoint")),
         ("auto_refresh_seconds", json!(300)),
+        ("watch", json!(true)),
         (
             "started_unix_seconds",
             json!(state.started_unix_seconds + 1),
@@ -229,6 +231,22 @@ async fn managed_ping_reports_identity_without_changing_direct_ping() {
     assert_eq!(
         handle_json_line(&fixture.index, r#"{"id":1,"method":"ping"}"#).result,
         Some(json!({"status":"ok"}))
+    );
+    server.shutdown(&identity).await;
+    server.wait().await;
+}
+
+#[tokio::test]
+async fn watch_status_is_disabled_for_direct_and_unwatched_managed_requests() {
+    let fixture = Fixture::new("watch-disabled");
+    let (identity, server) = fixture.serve();
+    assert_eq!(
+        handle_json_line(&fixture.index, r#"{"id":1,"method":"watch_status"}"#).result,
+        Some(json!({"enabled":false}))
+    );
+    assert_eq!(
+        server.request("watch_status", json!({})).await["result"]["enabled"],
+        false
     );
     server.shutdown(&identity).await;
     server.wait().await;
@@ -528,6 +546,7 @@ pub(super) fn test_identity(index: &Path) -> ServiceState {
         index_path: index.to_owned(),
         started_unix_seconds: 1,
         auto_refresh_seconds: None,
+        watch: false,
         instance_id: Some("test-generation".into()),
     }
 }

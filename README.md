@@ -18,7 +18,7 @@ Implemented prototype slices include the Rust core/scanner, in-memory, text and 
 
 The CLI and local daemon are usable for experiments. They are not yet a production desktop app or an authenticated AI data-access boundary.
 
-The managed daemon runs scans on a single background worker. Reads continue on a committed snapshot during refresh. Automatic full reconciliation is experimental and opt-in. Use `refresh_paths` for individual file changes on binary indices.
+The managed daemon runs scans on a single background worker. Reads continue on a committed snapshot during refresh. Use [native change tracking](docs/native-watch.md) with `service start <binary-index> --watch` to update files automatically. Scheduled full reconciliation is separately opt-in. Use `refresh_paths` for individual file changes on binary indices.
 
 See the [automatic-refresh design](docs/superpowers/specs/2026-07-10-service-auto-refresh-design.md) and [implementation and local benchmark results](docs/superpowers/plans/2026-07-10-service-auto-refresh.md#local-release-measurements). Cross-platform performance budgets remain open.
 
@@ -66,7 +66,7 @@ With a running service, send this single line to its IPC endpoint instead:
 {"id":1,"method":"refresh_paths","params":{"paths":["docs/old.md","docs/new.md"]}}
 ```
 
-No file contents or caller-supplied metadata are accepted. The batch inherits the saved scope. Use a full refresh for directory changes, case-only renames, unsupported path spellings or missed events. This is a caller-driven API, not a filesystem watcher. The service still runs its optional full reconciliation even under a stream of partial updates.
+No file contents or caller-supplied metadata are accepted. The batch inherits the saved scope. Use a full refresh for directory changes, case-only renames, unsupported path spellings or missed events. This API is caller-driven. To receive native OS events automatically, start the managed service with `--watch`. The service still runs its optional full reconciliation even under a stream of partial updates.
 
 Skip noisy directories by exact directory name while scanning:
 
@@ -177,7 +177,7 @@ ai-file-search fixture <root> <count>
 ai-file-search-daemon stdio <index-file>
 ai-file-search-daemon ipc <index-file> <endpoint>
 ai-file-search-daemon ipc-request <endpoint> [json-line]
-ai-file-search-daemon service start <index-file> [--endpoint <name>] [--auto-refresh-seconds <seconds>]
+ai-file-search-daemon service start <index-file> [--endpoint <name>] [--auto-refresh-seconds <seconds>] [--watch]
 ai-file-search-daemon service status [--json]
 ai-file-search-daemon service stop
 ```
@@ -201,9 +201,10 @@ Current behavior:
 - Managed Unix endpoints use an owned private `0700` directory and `0600` socket. The default uses a validated absolute `XDG_RUNTIME_DIR` when supplied, otherwise a private per-user temporary runtime directory, with a state-path-derived socket name. Custom endpoints must be absolute and have an existing private owned parent. Unsafe existing directories are rejected, not repaired by changing their permissions.
 - Unix endpoint ownership uses a persistent adjacent lock and socket device/inode/state-owner record. Stale recovery requires the recorded socket and canonical state owner to match, ownership to be available and a definitive connection refusal. Live, unknown, timed-out, unrecorded, replaced, non-socket and linked paths are not deleted. Keep the lock file after exit; a gracefully removed endpoint can be rebound by a different state owner without replacing the lock.
 - Managed connections accept one newline-terminated UTF-8 request (at most 64 KiB including newline), write one response, then close. Read and response-write deadlines are each 5 seconds; idle, trickling, oversized, malformed, and disconnected clients do not stop the managed server. Reconnect for the next request. Stdio keeps its multi-request behavior; manually started `ipc` retains its separate legacy transport semantics.
-- Service-management health/shutdown transactions have a 5-second total connect/write/read budget and a 1 MiB response cap. Health uses parsed response identity, not string matching. The startup readiness loop has a 2-second total budget; timeouts or identity mismatches never authorize replacement of a live instance.
-- Persistent `<state-filename>.startup.lock` and `<state-filename>.instance.lock` distinguish coordinated state transitions from the child lifetime. Do not unlink these files to clear contention. Matching index/endpoint/interval returns the existing instance; changing configuration requires stop/start. CLI stop verifies the persisted child-generated `instance_id` and startup timestamp, waits for instance/index release and removes only matching state, never killing a saved PID. Legacy state without `instance_id` remains readable but cannot claim a newer managed instance by PID alone.
+- Service-management health/shutdown transactions have a 5-second total connect/write/read budget and a 1 MiB response cap. Health uses parsed response identity, not string matching. The startup readiness loop has a 2-second total budget (60 seconds with `--watch` for recursive registration); timeouts or identity mismatches never authorize replacement of a live instance.
+- Persistent `<state-filename>.startup.lock` and `<state-filename>.instance.lock` distinguish coordinated state transitions from the child lifetime. Do not unlink these files to clear contention. Matching index/endpoint/interval/watch mode returns the existing instance; changing configuration requires stop/start. CLI stop verifies the persisted child-generated `instance_id` and startup timestamp, waits for instance/index release and removes only matching state, never killing a saved PID. Legacy state without `instance_id` remains readable but cannot claim a newer managed instance by PID alone.
 - `service status --json` reports `running`, `stopped`, `starting`, `unresponsive`, `stale`, or `error`. Malformed/unreadable state is an explicit error. State files have a 64 KiB serialized limit and are exclusively created, flushed/synced and atomically replaced; failed publication preserves old bytes and reaps only the newly spawned child.
+- `--watch` uses a binary index with a known policy and absolute root. It registers before serving, then reconciles offline changes. Wait for `watch_status.ready` before depending on the initial reconciliation. It can be combined with `--auto-refresh-seconds`.
 - `--auto-refresh-seconds` accepts `30..=86400`. The first attempt waits one period after binding. Each automatic success or failure and each successful manual `refresh`/`reindex` starts a new full wait from completion. Missed intervals do not accumulate. Stop and restart to change the interval or omit it to disable scheduling.
 - `ai-file-search-daemon service start` requires an index file with stored root metadata; `index_status`, `refresh`, and `reindex` reject explicit roots that differ from that stored root.
 - `--exclude-name <name>` can be repeated on scanning commands to skip directories with an exact file name match, such as `node_modules`, `.git`, or `target`.
@@ -223,6 +224,7 @@ The daemon serves newline-delimited JSON-RPC-like requests over stdio and platfo
 methods  -> returns protocol version and available method names
 ping     -> returns {"status":"ok"}
 refresh_status -> no params; reports automatic attempts without opening the index or scanning
+watch_status   -> no params; reports native registration, readiness, queue and update counters
 index_status -> params {"root":"optional with stored root metadata (if supplied, must match); otherwise required","exclude_names":["optional"]}; returns needs_refresh and change counts without saving
 refresh  -> params {"root":"optional; must match stored root","exclude_names":["optional"]}
 refresh_paths -> params {"paths":["relative/file"]}; binary only, no root or policy overrides
@@ -254,7 +256,7 @@ $env:AIFS_BENCH_MIX = '1'
 
 - Both formats use a single local snapshot; binary v2 is opt-in. Sparse and short matches may still require many blocks.
 - Search is file-name substring search only.
-- File watching is not implemented. A path batch is incremental, while `index_status` and `refresh` still enumerate the whole root.
+- Native [file watching](docs/native-watch.md) is opt-in for Windows, Linux and macOS. It is eventually consistent. Directory changes and overflow can trigger full reconciliation; `index_status` and `refresh` still enumerate the entire root.
 - `index_status` is a full scan. Calling it and then `refresh` performs two scans. Use `refresh_status` for the latest automatic outcome.
 - Legacy scan policy is unknown until an explicit rebuild. Older readers can query new metadata, but older writers drop policy records; do not mix old and new writers. Malformed or unsupported policy metadata is rejected without changing the file.
 - Full scans and parsed indices still use O(N) metadata memory. Loading reuses one line buffer, save streams borrowed records, and CLI/RPC refresh comparison merges ordered borrowed records without cloning the saved snapshot or constructing extra path maps. Parsed metadata, candidate scan records and the longest input record still contribute to peak memory. Actual process-memory, latency and cross-platform performance budgets have not been validated.

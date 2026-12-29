@@ -4,6 +4,7 @@ mod managed;
 mod managed_ipc;
 mod scheduler;
 pub mod service;
+mod watch;
 
 #[cfg(unix)]
 mod unix_endpoint;
@@ -20,8 +21,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ai_file_search_indexer::{
-    FileIndexStore, FileIndexWriter, IndexWriterGuard, IndexedFile, RefreshSummary, ScanOptions,
-    Scanner,
+    BinaryIndex, FileIndexStore, FileIndexWriter, IndexWriterGuard, IndexedFile, RefreshSummary,
+    ScanOptions, Scanner,
 };
 use ai_file_search_protocol::{Request, Response};
 use managed::{AutoScope, ManagedSession, QueryCache};
@@ -34,7 +35,7 @@ use service::{
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-const USAGE: &str = "usage: ai-file-search-daemon <stdio <index-file>|handle <index-file> <json-line>|ipc <index-file> <endpoint>|ipc-request <endpoint> [json-line]|service start <index-file> [--endpoint <name>] [--auto-refresh-seconds <seconds>]|service status [--json]|service stop>\n";
+const USAGE: &str = "usage: ai-file-search-daemon <stdio <index-file>|handle <index-file> <json-line>|ipc <index-file> <endpoint>|ipc-request <endpoint> [json-line]|service start <index-file> [--endpoint <name>] [--auto-refresh-seconds <seconds>] [--watch]|service status [--json]|service stop>\n";
 const MIN_AUTO_REFRESH_SECONDS: u64 = 30;
 const MAX_AUTO_REFRESH_SECONDS: u64 = 86_400;
 
@@ -306,11 +307,17 @@ fn lifecycle_error(context: &str, error: impl std::fmt::Display) -> CliResult {
 }
 
 async fn service_start(args: &[String], state_path: &Path) -> CliResult {
-    let parsed = match parse_service_start_args(args) {
-        Ok(parsed) => parsed,
+    let Some((index, flags)) = args
+        .split_first()
+        .filter(|(path, _)| !path.starts_with("--"))
+    else {
+        return usage_error();
+    };
+    let (endpoint, refresh) = match parse_service_options(flags, None) {
+        Ok(options) => options,
         Err(result) => return result,
     };
-    let index_path = match resolve_index_path(parsed.index_path) {
+    let index_path = match resolve_index_path(index) {
         Ok(path) => path,
         Err(result) => return result,
     };
@@ -325,7 +332,7 @@ async fn service_start(args: &[String], state_path: &Path) -> CliResult {
         Err(error) => return lifecycle_error("service coordination failed", error),
     };
     let state_path = coordination.state_path();
-    let endpoint = match resolve_managed_endpoint(&parsed.endpoint, state_path) {
+    let endpoint = match resolve_managed_endpoint(endpoint, state_path) {
         Ok(endpoint) => endpoint,
         Err(error) => return lifecycle_error("service endpoint resolve failed", error),
     };
@@ -342,11 +349,11 @@ async fn service_start(args: &[String], state_path: &Path) -> CliResult {
             Ok(identity) if active && identity_matches(&identity, &state) => {
                 if state.index_path != index_path
                     || !same_endpoint(&state.endpoint, &endpoint)
-                    || state.auto_refresh_seconds != parsed.auto_refresh_seconds
+                    || !refresh.matches(&state)
                 {
                     return lifecycle_error(
                         "service configuration mismatch",
-                        "stop the running service before changing index, endpoint, or interval",
+                        "stop the running service before changing index, endpoint, interval, or watch mode",
                     );
                 }
                 #[cfg(windows)]
@@ -369,32 +376,18 @@ async fn service_start(args: &[String], state_path: &Path) -> CliResult {
             Ok(guard) => guard,
             Err(result) => return result,
         };
-        if let Err(result) =
-            validate_index_root_metadata(guard.index_path(), parsed.auto_refresh_seconds.is_some())
-        {
+        if let Err(result) = validate_index_root_metadata(guard.index_path(), refresh) {
             return result;
         }
         guard.index_path().to_path_buf()
     };
 
-    let mut child = match spawn_service_child(
-        &index_path,
-        &endpoint,
-        parsed.auto_refresh_seconds,
-        state_path,
-    ) {
+    let mut child = match spawn_service_child(&index_path, &endpoint, refresh, state_path) {
         Ok(child) => child,
         Err(result) => return result,
     };
 
-    wait_for_started_service(
-        &endpoint,
-        &index_path,
-        parsed.auto_refresh_seconds,
-        state_path,
-        &mut child,
-    )
-    .await
+    wait_for_started_service(&endpoint, &index_path, refresh, state_path, &mut child).await
 }
 
 fn acquire_service_writer(index_path: &Path) -> Result<IndexWriterGuard, CliResult> {
@@ -405,41 +398,48 @@ fn acquire_service_writer(index_path: &Path) -> Result<IndexWriterGuard, CliResu
     })
 }
 
-struct ServiceStartArgs<'a> {
-    index_path: &'a str,
-    endpoint: String,
+#[derive(Clone, Copy, Default)]
+struct RefreshOptions {
     auto_refresh_seconds: Option<u64>,
+    watch: bool,
 }
 
-fn parse_service_start_args(args: &[String]) -> Result<ServiceStartArgs<'_>, CliResult> {
-    let Some(index_path) = args.first() else {
-        return Err(usage_error());
-    };
+impl RefreshOptions {
+    fn matches(self, state: &ServiceState) -> bool {
+        self.auto_refresh_seconds == state.auto_refresh_seconds && self.watch == state.watch
+    }
 
-    let mut endpoint = None;
-    let mut auto_refresh_seconds = None;
-    let mut arguments = args[1..].iter();
+    fn needs_scope(self) -> bool {
+        self.watch || self.auto_refresh_seconds.is_some()
+    }
+}
+
+fn parse_service_options<'a>(
+    args: &'a [String],
+    mut endpoint: Option<&'a str>,
+) -> Result<(&'a str, RefreshOptions), CliResult> {
+    let mut refresh = RefreshOptions::default();
+    let mut arguments = args.iter();
     while let Some(flag) = arguments.next() {
-        let Some(value) = arguments.next() else {
-            return Err(usage_error());
-        };
         match flag.as_str() {
-            "--endpoint" if endpoint.is_none() => endpoint = Some(value.clone()),
-            "--auto-refresh-seconds" if auto_refresh_seconds.is_none() => {
-                let Some(seconds) = parse_auto_refresh_seconds(value) else {
-                    return Err(usage_error());
-                };
-                auto_refresh_seconds = Some(seconds);
+            "--watch" if !refresh.watch => refresh.watch = true,
+            "--endpoint" if endpoint.is_none() => {
+                endpoint = Some(arguments.next().ok_or_else(usage_error)?);
+            }
+            "--auto-refresh-seconds" if refresh.auto_refresh_seconds.is_none() => {
+                let value = arguments.next().ok_or_else(usage_error)?;
+                refresh.auto_refresh_seconds =
+                    Some(parse_auto_refresh_seconds(value).ok_or_else(usage_error)?);
             }
             _ => return Err(usage_error()),
         }
     }
 
-    Ok(ServiceStartArgs {
-        index_path,
-        endpoint: endpoint.unwrap_or_else(|| DEFAULT_ENDPOINT.to_owned()),
-        auto_refresh_seconds,
-    })
+    let endpoint = endpoint.unwrap_or(DEFAULT_ENDPOINT);
+    if endpoint.starts_with("--") {
+        return Err(usage_error());
+    }
+    Ok((endpoint, refresh))
 }
 
 fn resolve_index_path(index_path: &str) -> Result<PathBuf, CliResult> {
@@ -452,37 +452,49 @@ fn resolve_index_path(index_path: &str) -> Result<PathBuf, CliResult> {
 
 fn validate_index_root_metadata(
     index_path: &Path,
-    auto_refresh: bool,
+    refresh: RefreshOptions,
 ) -> Result<Option<AutoScope>, CliResult> {
-    let (root, policy) = FileIndexStore::read_scope(index_path).map_err(|error| CliResult {
-        exit_code: 1,
-        stdout: String::new(),
-        stderr: format!("index open failed: {error}\n"),
-    })?;
+    let open_error = |error| lifecycle_error("index open failed", error);
+    let (root, policy) = if refresh.watch {
+        let Some(index) = BinaryIndex::open(index_path).map_err(open_error)? else {
+            return Err(lifecycle_error(
+                "--watch requires a binary index",
+                "rebuild with ai-file-search index <root> <index-file> --binary",
+            ));
+        };
+        index.into_scope()
+    } else {
+        FileIndexStore::read_scope(index_path).map_err(open_error)?
+    };
+    let (binary, mode) = if refresh.watch {
+        (" --binary", "--watch")
+    } else {
+        ("", "auto refresh")
+    };
 
-    let root = root.ok_or_else(|| CliResult {
-        exit_code: 1,
-        stdout: String::new(),
-        stderr: "index root metadata missing: run ai-file-search index <root> <index-file>\n"
-            .to_owned(),
+    let root = root.ok_or_else(|| {
+        lifecycle_error(
+            "index root metadata missing",
+            format!("run ai-file-search index <root> <index-file>{binary}"),
+        )
     })?;
-    if !auto_refresh {
+    if !refresh.needs_scope() {
         return Ok(None);
     }
 
     let Some(policy) = policy else {
-        return Err(CliResult {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: "index scan policy missing: rebuild with ai-file-search index <root> <index-file> [--exclude-name <name>] before enabling auto refresh\n".to_owned(),
-        });
+        return Err(lifecycle_error(
+            "index scan policy missing",
+            format!(
+                "rebuild with ai-file-search index <root> <index-file>{binary} [--exclude-name <name>] before enabling {mode}"
+            ),
+        ));
     };
     if !root.is_absolute() {
-        return Err(CliResult {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: "index root must be absolute for auto refresh: rebuild with ai-file-search index <root> <index-file>\n".to_owned(),
-        });
+        return Err(lifecycle_error(
+            &format!("index root must be absolute for {mode}"),
+            format!("rebuild with ai-file-search index <root> <index-file>{binary}"),
+        ));
     }
     let root = std::fs::canonicalize(root).map_err(|error| CliResult {
         exit_code: 1,
@@ -515,16 +527,21 @@ fn service_running_result(state: &ServiceState) -> CliResult {
 fn spawn_service_child(
     index_path: &Path,
     endpoint: &str,
-    auto_refresh_seconds: Option<u64>,
+    refresh: RefreshOptions,
     state_path: &Path,
 ) -> Result<Child, CliResult> {
-    service_child_command(index_path, endpoint, auto_refresh_seconds, state_path)?
+    let mut child = service_child_command(
+        index_path,
+        endpoint,
+        refresh.auto_refresh_seconds,
+        state_path,
+    )?;
+    if refresh.watch {
+        child.arg("--watch");
+    }
+    child
         .spawn()
-        .map_err(|error| CliResult {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: format!("service spawn failed: {error}\n"),
-        })
+        .map_err(|error| lifecycle_error("service spawn failed", error))
 }
 
 fn service_child_command(
@@ -577,12 +594,18 @@ fn service_child_command(
 async fn wait_for_started_service(
     endpoint: &str,
     index_path: &Path,
-    auto_refresh_seconds: Option<u64>,
+    refresh: RefreshOptions,
     state_path: &Path,
     child: &mut Child,
 ) -> CliResult {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    for _ in 0..40 {
+    // Recursive watch registration can require a directory walk before the first ping.
+    let startup_timeout = if refresh.watch {
+        Duration::from_mins(1)
+    } else {
+        Duration::from_secs(2)
+    };
+    let deadline = Instant::now() + startup_timeout;
+    while Instant::now() < deadline {
         match child.try_wait() {
             Ok(None) => {}
             Ok(Some(status)) => {
@@ -609,7 +632,7 @@ async fn wait_for_started_service(
             && state.pid == child.id()
             && state.index_path == index_path
             && same_endpoint(&state.endpoint, endpoint)
-            && state.auto_refresh_seconds == auto_refresh_seconds
+            && refresh.matches(&state)
             && state.instance_id.as_ref().is_some_and(|id| !id.is_empty())
             && ServiceCoordination::instance_active(state_path).unwrap_or(false)
             && matches!(child.try_wait(), Ok(None))
@@ -633,10 +656,7 @@ async fn wait_for_started_service(
                 stderr: String::new(),
             };
         }
-        if Instant::now() >= deadline {
-            break;
-        }
-        sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(50))).await;
     }
 
     reap_service_child(child);
@@ -683,7 +703,10 @@ async fn ping_service(endpoint: &str) -> io::Result<serde_json::Value> {
 }
 
 fn service_identity(state: &ServiceState) -> serde_json::Value {
-    json!({"pid":state.pid,"index_path":state.index_path,"endpoint":state.endpoint,"auto_refresh_seconds":state.auto_refresh_seconds,"started_unix_seconds":state.started_unix_seconds,"instance_id":state.instance_id})
+    let mut identity = json!(state);
+    // Legacy pings included a null generation even when state files omitted it.
+    identity["instance_id"] = json!(state.instance_id);
+    identity
 }
 
 fn new_instance_id() -> String {
@@ -783,12 +806,37 @@ async fn verify_reused_managed_endpoint(endpoint: &str) -> io::Result<()> {
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pipe policy check timed out"))?
 }
 
+#[doc(hidden)]
+pub async fn service_run_cli(args: &[String]) -> i32 {
+    let [index, endpoint, flags @ ..] = args else {
+        eprint!("{USAGE}");
+        return 2;
+    };
+    if index.starts_with("--") {
+        eprint!("{USAGE}");
+        return 2;
+    }
+    let Ok((endpoint, refresh)) = parse_service_options(flags, Some(endpoint)) else {
+        eprint!("{USAGE}");
+        return 2;
+    };
+    service_run_configured(Path::new(index), endpoint, refresh).await
+}
+
 pub async fn service_run(
     index_path: &Path,
     endpoint: &str,
     auto_refresh_seconds: Option<u64>,
 ) -> i32 {
-    if auto_refresh_seconds.is_some_and(|seconds| {
+    let refresh = RefreshOptions {
+        auto_refresh_seconds,
+        watch: false,
+    };
+    service_run_configured(index_path, endpoint, refresh).await
+}
+
+async fn service_run_configured(index_path: &Path, endpoint: &str, refresh: RefreshOptions) -> i32 {
+    if refresh.auto_refresh_seconds.is_some_and(|seconds| {
         !(MIN_AUTO_REFRESH_SECONDS..=MAX_AUTO_REFRESH_SECONDS).contains(&seconds)
     }) {
         return 2;
@@ -807,8 +855,8 @@ pub async fn service_run(
             return result.exit_code;
         }
     };
-    let scope = if auto_refresh_seconds.is_some() {
-        match validate_index_root_metadata(guard.index_path(), true) {
+    let scope = if refresh.needs_scope() {
+        match validate_index_root_metadata(guard.index_path(), refresh) {
             Ok(scope) => scope,
             Err(result) => {
                 eprint!("{}", result.stderr);
@@ -837,7 +885,8 @@ pub async fn service_run(
         pid: std::process::id(),
         index_path: guard.index_path().to_path_buf(),
         started_unix_seconds: now_unix_seconds(),
-        auto_refresh_seconds,
+        auto_refresh_seconds: refresh.auto_refresh_seconds,
+        watch: refresh.watch,
         instance_id: Some(new_instance_id()),
     };
     // The server drains its worker and drops the writer before stop can
@@ -881,7 +930,20 @@ async fn serve_managed_ipc(
         artifacts.extend(endpoint_guard.artifact_paths());
         artifacts
     };
-    let session = ManagedSession::new(guard, artifacts, identity.auto_refresh_seconds, scope);
+    // Register before serving the first readiness ping.
+    let watcher = if identity.watch {
+        Some(watch::Watch::start(
+            scope.as_ref().expect("watch scope"),
+            guard.index_path(),
+            &artifacts,
+        )?)
+    } else {
+        None
+    };
+    let mut session = ManagedSession::new(guard, artifacts, identity.auto_refresh_seconds, scope);
+    if let Some(watcher) = watcher {
+        session.enable_watch(watcher);
+    }
     managed_ipc::serve(identity, session, &mut listener).await
 }
 
@@ -996,6 +1058,10 @@ fn dispatch(
                 |state| state.scheduler.status(),
             ),
         ),
+        "watch_status" => Response::success(
+            id,
+            session.map_or_else(|| json!({"enabled":false}), |state| state.watch_status()),
+        ),
         "shutdown" => Response::success(id, json!({"status":"shutting_down"})),
         "search" | "stats" => {
             QueryCache::answer(index_path, request, session.map(|state| &mut state.cache))
@@ -1025,6 +1091,10 @@ fn method_catalog(id: u64) -> Response {
                 },
                 {
                     "name": "refresh_status",
+                    "params": {},
+                },
+                {
+                    "name": "watch_status",
                     "params": {},
                 },
                 {
@@ -1513,6 +1583,23 @@ mod startup_tests {
     use std::time::Instant;
 
     #[test]
+    fn watch_options_reject_duplicates_and_values_in_parent_and_child() {
+        for flags in [
+            &["--watch", "--watch"][..],
+            &["--watch", "true"],
+            &["--watch=true"],
+            &["--watch", "--auto-refresh-seconds", "29"],
+            &["--auto-refresh-seconds", "--watch"],
+            &["--endpoint", "--watch"],
+        ] {
+            let args = flags.iter().map(ToString::to_string).collect::<Vec<_>>();
+            for endpoint in [None, Some("child")] {
+                assert!(parse_service_options(&args, endpoint).is_err(), "{flags:?}");
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "startup subprocess helper"]
     fn startup_child_without_endpoint() {
         let index = PathBuf::from(std::env::var_os("AIFS_TEST_STARTUP_INDEX").unwrap());
@@ -1543,7 +1630,7 @@ mod startup_tests {
         let result = wait_for_started_service(
             &fixture.endpoint(),
             &fixture.index,
-            None,
+            RefreshOptions::default(),
             &fixture.path.join("state.json"),
             &mut child.0,
         )
@@ -1557,6 +1644,30 @@ mod startup_tests {
         assert!(IndexWriterGuard::acquire(&fixture.index).is_ok());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn watch_startup_waits_past_the_normal_deadline_but_remains_bounded() {
+        let fixture = StartupFixture::new("watch-timeout");
+        let mut child = fixture.child(Some(&fixture.path.join("ready")));
+        let state_path = fixture.path.join("state.json");
+        let refresh = RefreshOptions {
+            watch: true,
+            auto_refresh_seconds: None,
+        };
+        let started = tokio::time::Instant::now();
+        let result = wait_for_started_service(
+            &fixture.endpoint(),
+            &fixture.index,
+            refresh,
+            &state_path,
+            &mut child.0,
+        )
+        .await;
+        assert_eq!(result.stderr, "service did not become healthy\n");
+        assert!((Duration::from_mins(1)..Duration::from_secs(61)).contains(&started.elapsed()));
+        assert!(child.0.try_wait().unwrap().is_some());
+        assert!(!state_path.exists());
+    }
+
     #[tokio::test]
     async fn startup_child_lock_race_exits_quickly_and_is_reaped() {
         let fixture = StartupFixture::new("lock-race");
@@ -1566,7 +1677,7 @@ mod startup_tests {
         let result = wait_for_started_service(
             &fixture.endpoint(),
             &fixture.index,
-            None,
+            RefreshOptions::default(),
             &fixture.path.join("state.json"),
             &mut child.0,
         )
@@ -1598,6 +1709,7 @@ mod startup_tests {
             index_path: fixture.index.clone(),
             started_unix_seconds: 1,
             auto_refresh_seconds: None,
+            watch: false,
             instance_id: None,
         };
         write_state(&state_path, &old).unwrap();
@@ -1628,9 +1740,14 @@ mod startup_tests {
         let published_index = fs::canonicalize(index.parent().unwrap())
             .unwrap()
             .join(index.file_name().unwrap());
-        let result =
-            wait_for_started_service(&endpoint, &published_index, None, &state_path, &mut child.0)
-                .await;
+        let result = wait_for_started_service(
+            &endpoint,
+            &published_index,
+            RefreshOptions::default(),
+            &state_path,
+            &mut child.0,
+        )
+        .await;
         assert_eq!(result.exit_code, 1);
         assert!(
             result.stderr.starts_with("service state write failed:"),

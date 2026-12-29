@@ -27,6 +27,8 @@ pub struct ServiceState {
     pub started_unix_seconds: u64,
     #[serde(default)]
     pub auto_refresh_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
 }
@@ -285,12 +287,12 @@ fn render_state_text(status: &str, state: &ServiceState) -> String {
     let auto_refresh = state
         .auto_refresh_seconds
         .map_or_else(String::new, |seconds| format!(" auto refresh: {seconds}s"));
+    let watch = if state.watch { " watch: enabled" } else { "" };
     format!(
-        "{status} endpoint={} pid={} index={}{}\n",
+        "{status} endpoint={} pid={} index={}{auto_refresh}{watch}\n",
         state.endpoint,
         state.pid,
-        state.index_path.display(),
-        auto_refresh
+        state.index_path.display()
     )
 }
 
@@ -319,6 +321,9 @@ fn render_state_json(status: &str, state: &ServiceState) -> serde_json::Value {
     });
     if let Some(seconds) = state.auto_refresh_seconds {
         value["auto_refresh_seconds"] = json!(seconds);
+    }
+    if state.watch {
+        value["watch"] = json!(true);
     }
     value
 }

@@ -303,7 +303,8 @@ fn inspect_component(path: &Path) -> io::Result<fs::Metadata> {
     Ok(metadata)
 }
 
-struct IndexArtifacts {
+/// Resolved index and runtime artifact names shared by scanners and native listeners.
+pub struct IndexArtifacts {
     index: PathBuf,
     lock: PathBuf,
     publication_prefix: std::ffi::OsString,
@@ -312,7 +313,9 @@ struct IndexArtifacts {
 }
 
 impl IndexArtifacts {
-    fn resolve(index_path: &Path, runtime_artifacts: &[PathBuf]) -> io::Result<Self> {
+    /// # Errors
+    /// Returns an error if an artifact path cannot be resolved.
+    pub fn resolve(index_path: &Path, runtime_artifacts: &[PathBuf]) -> io::Result<Self> {
         let index = resolve_index_path(index_path, false)?;
         let runtime_artifacts = runtime_artifacts
             .iter()
@@ -352,7 +355,9 @@ impl IndexArtifacts {
                 .any(|path| path.parent() == Some(directory))
     }
 
-    fn excludes(&self, path: &Path) -> bool {
+    /// Checks an absolute path without performing filesystem I/O.
+    #[must_use]
+    pub fn excludes(&self, path: &Path) -> bool {
         if path == self.index || path == self.lock || self.runtime_artifacts.contains(path) {
             return true;
         }

@@ -44,6 +44,7 @@ async fn managed_service_owns_index_and_reuses_guard_for_refresh() {
                 .as_u64()
                 .unwrap(),
             auto_refresh_seconds: None,
+            watch: false,
             instance_id: Some(
                 identity["result"]["service"]["instance_id"]
                     .as_str()

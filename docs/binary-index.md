@@ -63,7 +63,8 @@ control characters, dot segments, links and reparse points. Use exact on-disk
 spelling and a trusted tree. Concurrent directory replacement is not protected.
 Missing and excluded files act as deletions. Other errors reject the batch.
 Renames need both names. A change is detected by size or whole-second mtime,
-not content. No change means no write. No OS watcher is installed.
+not content. No change means no write. [Native watching](native-watch.md)
+is opt-in with `service start <index> --watch`.
 
 The writer checks only requested files and necessary ancestors. It looks up
 the prior record in the journal or binary-searches the first paths of base

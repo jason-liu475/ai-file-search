@@ -45,6 +45,7 @@ fn service_status_json_reports_stale_when_state_endpoint_is_unreachable() {
             index_path: fixture.path().join("index.txt"),
             started_unix_seconds: 1_782_281_286,
             auto_refresh_seconds: None,
+            watch: false,
             instance_id: None,
         },
     )
@@ -222,6 +223,136 @@ fn service_start_rejects_invalid_auto_refresh_seconds() {
         assert_eq!(result.exit_code, 2);
         assert_eq!(result.stdout, "");
         assert!(result.stderr.starts_with("usage: ai-file-search-daemon "));
+    }
+}
+
+#[tokio::test]
+async fn watch_requires_binary_index_and_valid_scope_in_parent_and_child() {
+    let fixture = TestDir::new("invalid-watch-scope");
+    let root = fixture.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let state = fixture.path().join("state.json");
+    let index = fixture.path().join("index.bin");
+    let endpoint = service_start_endpoint(&fixture);
+    let _stop = ServiceStopGuard::new(&state);
+    for (binary, policy, path, error) in [
+        (
+            false,
+            true,
+            root.as_path(),
+            "--watch requires a binary index",
+        ),
+        (true, false, &root, "index scan policy missing:"),
+        (
+            true,
+            true,
+            Path::new("relative"),
+            "index root must be absolute",
+        ),
+    ] {
+        save_service_index_with_format(&index, path, policy, binary);
+        let before = fs::read(&index).unwrap();
+        for child in [false, true] {
+            let mut command = Command::new(daemon_binary());
+            if child {
+                command.arg("service-run").arg(&index).arg(&endpoint);
+            } else {
+                command
+                    .args(["service", "start"])
+                    .arg(&index)
+                    .args(["--endpoint", &endpoint]);
+            }
+            let mut process = ChildGuard::spawn(
+                command
+                    .env(SERVICE_STATE_ENV, &state)
+                    .arg("--watch")
+                    .stderr(Stdio::piped()),
+            );
+            assert_eq!(wait_for_exit(&mut process.0).await.code(), Some(1));
+            let mut stderr = String::new();
+            process
+                .0
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            assert!(stderr.starts_with(error), "child={child}: {stderr}");
+            assert!(!state.exists());
+            assert_eq!(fs::read(&index).unwrap(), before);
+            assert!(IndexWriterGuard::acquire(&index).is_ok());
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn watch_is_part_of_service_identity_independent_of_the_timer() {
+    let fixture = TestDir::new("watch-identity");
+    let state_path = fixture.path().join("state.json");
+    let root = fixture.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let index = fixture.path().join("index.bin");
+    let endpoint = service_start_endpoint(&fixture);
+    save_service_index_with_format(&index, &root, true, true);
+    let service = |action: &str| {
+        let mut command = Command::new(daemon_binary());
+        command
+            .env(SERVICE_STATE_ENV, &state_path)
+            .args(["service", action]);
+        command
+    };
+    for interval in [None, Some(300)] {
+        let mut stop = ServiceStopGuard::new(&state_path);
+        let start = |watch: bool| {
+            let mut command = service("start");
+            command.arg(&index);
+            if watch {
+                command.arg("--watch");
+            }
+            if let Some(seconds) = interval {
+                command
+                    .arg("--auto-refresh-seconds")
+                    .arg(seconds.to_string());
+            }
+            command.args(["--endpoint", &endpoint]);
+            command
+        };
+        let started = start(true).stdout(Stdio::null()).status().unwrap();
+        assert!(started.success(), "{started:?}");
+        let state = read_state(&state_path).unwrap().unwrap();
+        assert!(state.watch);
+        assert_eq!(state.auto_refresh_seconds, interval);
+        let ping = send_ipc_request(&endpoint, r#"{"id":1,"method":"ping"}"#)
+            .await
+            .unwrap();
+        let ping: serde_json::Value = serde_json::from_str(&ping).unwrap();
+        assert_eq!(ping["result"]["service"], serde_json::json!(state));
+        let timer = send_ipc_request(&endpoint, r#"{"id":2,"method":"refresh_status"}"#)
+            .await
+            .unwrap();
+        let timer: serde_json::Value = serde_json::from_str(&timer).unwrap();
+        assert_eq!(timer["result"]["enabled"], interval.is_some());
+        let output = service("status").arg("--json").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(status["status"], "running");
+        assert_eq!(status["watch"], true);
+        assert_eq!(
+            status.get("auto_refresh_seconds"),
+            interval.map(|s| serde_json::json!(s)).as_ref()
+        );
+        let text = service("status").output().unwrap();
+        assert!(String::from_utf8_lossy(&text.stdout).contains("watch: enabled"));
+        let reused = start(true).output().unwrap();
+        assert!(reused.status.success() && reused.stdout.starts_with(b"running "));
+        let mismatch = start(false).output().unwrap();
+        assert_eq!(mismatch.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&mismatch.stderr).contains("configuration mismatch"));
+        assert_eq!(read_state(&state_path).unwrap(), Some(state));
+        assert!(service("stop").output().unwrap().status.success());
+        assert!(!state_path.exists());
+        stop.disarm();
     }
 }
 
@@ -618,11 +749,23 @@ async fn service_scan_policy_hidden_no_auto_keeps_legacy_behavior() {
 }
 
 fn save_service_index(index_path: &Path, root: &Path, known_policy: bool) {
+    save_service_index_with_format(index_path, root, known_policy, false);
+}
+
+fn save_service_index_with_format(
+    index_path: &Path,
+    root: &Path,
+    known_policy: bool,
+    binary: bool,
+) {
     let mut guard = IndexWriterGuard::acquire(index_path).unwrap();
     let mut store = FileIndexWriter::new(&mut guard);
     store.set_root_path(root);
     if known_policy {
         store.set_scan_policy(ScanOptions::default());
+    }
+    if binary {
+        store.use_binary_format();
     }
     store.save().unwrap();
 }

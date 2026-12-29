@@ -156,6 +156,7 @@ fn handler_returns_method_catalog() {
             "{\"name\":\"methods\",\"params\":{}},",
             "{\"name\":\"ping\",\"params\":{}},",
             "{\"name\":\"refresh_status\",\"params\":{}},",
+            "{\"name\":\"watch_status\",\"params\":{}},",
             "{\"name\":\"index_status\",\"params\":{\"exclude_names\":\"optional string array\",\"root\":\"optional string with stored root metadata (if supplied, must match); otherwise required\"}},",
             "{\"name\":\"refresh\",\"params\":{\"exclude_names\":\"optional string array\",\"root\":\"optional string; must match stored root\"}},",
             "{\"name\":\"refresh_paths\",\"params\":{\"paths\":[\"relative/file\"]}},",

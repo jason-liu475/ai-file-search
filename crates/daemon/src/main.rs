@@ -3,7 +3,7 @@ use std::path::Path;
 
 use ai_file_search_daemon::{handle_json_line, parse_auto_refresh_seconds, run_async, service_run};
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     let exit_code = async_main().await;
     std::process::exit(exit_code);

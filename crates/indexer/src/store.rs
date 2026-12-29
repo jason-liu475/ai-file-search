@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet, btree_set};
 #[cfg(test)]
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -17,7 +18,68 @@ const TEMPORARY_CREATE_ATTEMPTS: usize = 32;
 
 #[derive(Clone, Debug, Default)]
 pub struct MemoryIndexStore {
-    files: BTreeMap<String, IndexedFile>,
+    files: BTreeSet<ByPath>,
+}
+
+// The record owns the key. Metadata must not participate in lookup or ordering.
+#[derive(Clone, Debug)]
+struct ByPath(IndexedFile);
+
+impl Borrow<str> for ByPath {
+    fn borrow(&self) -> &str {
+        self.0.relative_path.as_normalized()
+    }
+}
+
+impl PartialEq for ByPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.relative_path == other.0.relative_path
+    }
+}
+
+impl Eq for ByPath {}
+
+impl PartialOrd for ByPath {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ByPath {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        compare_paths(&self.0, &other.0)
+    }
+}
+
+fn compare_paths(left: &IndexedFile, right: &IndexedFile) -> std::cmp::Ordering {
+    left.relative_path
+        .as_normalized()
+        .cmp(right.relative_path.as_normalized())
+}
+
+fn ordered_files(mut files: Vec<IndexedFile>) -> Vec<IndexedFile> {
+    let mut duplicates = false;
+    let sorted = files.is_sorted_by(|a, b| {
+        let order = compare_paths(a, b);
+        duplicates |= order.is_eq();
+        order.is_le()
+    });
+    if !sorted {
+        // Stable sort retains input order for aliases of the same normalized path.
+        files.sort_by(compare_paths);
+    } else if !duplicates {
+        return files;
+    }
+
+    files.dedup_by(|later, earlier| {
+        if later.relative_path != earlier.relative_path {
+            return false;
+        }
+        // dedup_by discards its first argument.
+        std::mem::swap(earlier, later);
+        true
+    });
+    files
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -67,15 +129,11 @@ impl MemoryIndexStore {
     }
 
     pub fn upsert_file(&mut self, file: IndexedFile) {
-        self.files
-            .insert(file.relative_path.as_normalized().to_owned(), file);
+        self.files.replace(ByPath(file));
     }
 
     pub fn replace_all(&mut self, files: Vec<IndexedFile>) {
-        self.files.clear();
-        for file in files {
-            self.upsert_file(file);
-        }
+        self.files = ordered_files(files).into_iter().map(ByPath).collect();
     }
 
     pub fn remove_path(&mut self, path: &PathId) {
@@ -84,7 +142,7 @@ impl MemoryIndexStore {
 
     #[must_use]
     pub fn all_files(&self) -> Vec<IndexedFile> {
-        self.files.values().cloned().collect()
+        self.iter_files().cloned().collect()
     }
 
     /// Borrows records in normalized path order without cloning the snapshot.
@@ -92,7 +150,7 @@ impl MemoryIndexStore {
     pub fn iter_files(
         &self,
     ) -> impl DoubleEndedIterator<Item = &IndexedFile> + ExactSizeIterator + '_ {
-        self.files.values()
+        self.files.iter().map(|entry| &entry.0)
     }
 
     #[must_use]
@@ -102,18 +160,17 @@ impl MemoryIndexStore {
 
     #[must_use]
     pub fn total_size_bytes(&self) -> u64 {
-        self.files.values().map(|file| file.size_bytes).sum()
+        self.iter_files().map(|file| file.size_bytes).sum()
     }
 
     #[must_use]
     pub fn search_by_name(&self, query: &str) -> Vec<IndexedFile> {
-        let query = query.to_lowercase();
+        self.matching_files(query).cloned().collect()
+    }
 
-        self.files
-            .values()
-            .filter(|file| file_name(file).to_lowercase().contains(&query))
-            .cloned()
-            .collect()
+    /// Borrows filename matches in normalized path order.
+    pub fn matching_files(&self, query: &str) -> impl Iterator<Item = &IndexedFile> + '_ + use<'_> {
+        self.iter_files().filter(name_filter(query))
     }
 }
 
@@ -128,12 +185,100 @@ fn same_file_metadata(left: &IndexedFile, right: &IndexedFile) -> bool {
     left.size_bytes == right.size_bytes && left.modified_unix_seconds == right.modified_unix_seconds
 }
 
-fn file_name(file: &IndexedFile) -> &str {
-    file.relative_path
-        .as_normalized()
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
+impl IndexedFile {
+    /// The exact basename searched by the filename matcher.
+    #[must_use]
+    pub fn file_name(&self) -> &str {
+        self.relative_path
+            .as_normalized()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+    }
+}
+
+fn name_filter(query: &str) -> impl Fn(&&IndexedFile) -> bool + use<> {
+    let query = query.to_lowercase();
+    let ascii = query.is_ascii();
+    move |file| {
+        let Some((&first, rest)) = query.as_bytes().split_first() else {
+            return true;
+        };
+        let name = file.file_name();
+        if !name.is_ascii() {
+            // Lowercasing can expand or depend on context, even for an ASCII query.
+            return name.to_lowercase().contains(&query);
+        }
+        ascii
+            && name.as_bytes().windows(query.len()).any(|part| {
+                part[0].to_ascii_lowercase() == first && part[1..].eq_ignore_ascii_case(rest)
+            })
+    }
+}
+
+#[derive(Clone, Debug)]
+enum SnapshotFiles {
+    Ordered(Vec<IndexedFile>),
+    Editable(MemoryIndexStore),
+}
+
+impl SnapshotFiles {
+    // Switch once on a middle insertion/removal, avoiding repeated Vec shifts.
+    fn editable(&mut self) -> &mut MemoryIndexStore {
+        if let Self::Ordered(files) = self {
+            let files = std::mem::take(files).into_iter().map(ByPath).collect();
+            *self = Self::Editable(MemoryIndexStore { files });
+        }
+        let Self::Editable(store) = self else {
+            unreachable!()
+        };
+        store
+    }
+}
+
+enum SnapshotIter<'a> {
+    Ordered(std::slice::Iter<'a, IndexedFile>),
+    Editable(btree_set::Iter<'a, ByPath>),
+}
+
+impl<'a> Iterator for SnapshotIter<'a> {
+    type Item = &'a IndexedFile;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Ordered(files) => files.next(),
+            Self::Editable(files) => files.next().map(|entry| &entry.0),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Ordered(files) => files.size_hint(),
+            Self::Editable(files) => files.size_hint(),
+        }
+    }
+}
+
+impl DoubleEndedIterator for SnapshotIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Ordered(files) => files.next_back(),
+            Self::Editable(files) => files.next_back().map(|entry| &entry.0),
+        }
+    }
+}
+
+impl ExactSizeIterator for SnapshotIter<'_> {}
+
+// BTreeSet exposes neither node capacity nor occupancy. Budget for a sparse
+// root, half-full nodes and their links, separate from the strings they own.
+fn tree_bytes<T>(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    len.saturating_mul(2)
+        .saturating_add(11)
+        .saturating_mul(size_of::<T>() + size_of::<usize>())
 }
 
 /// An immutable, independently cloneable index snapshot.
@@ -156,7 +301,7 @@ fn file_name(file: &IndexedFile) -> &str {
 #[derive(Clone, Debug)]
 pub struct FileIndexStore {
     path: PathBuf,
-    memory: MemoryIndexStore,
+    files: SnapshotFiles,
     root_path: Option<PathBuf>,
     scan_policy: Option<ScanOptions>,
 }
@@ -167,7 +312,7 @@ impl FileIndexStore {
     pub fn new(path: &Path) -> Self {
         Self {
             path: path.to_owned(),
-            memory: MemoryIndexStore::new(),
+            files: SnapshotFiles::Ordered(Vec::new()),
             root_path: None,
             scan_policy: None,
         }
@@ -190,7 +335,7 @@ impl FileIndexStore {
     }
 
     fn from_reader(path: &Path, mut reader: impl BufRead) -> io::Result<Self> {
-        let mut memory = MemoryIndexStore::new();
+        let mut files = Vec::new();
         let mut root_path = None;
         let mut policy_seen = false;
         let mut exclusions_seen = false;
@@ -221,36 +366,33 @@ impl FileIndexStore {
             if line.is_empty() {
                 continue;
             }
-            if has_header {
-                let mut parts = line.splitn(3, '\t');
-                match (parts.next(), parts.next()) {
-                    (Some("meta"), Some("scan_policy")) => {
+            if has_header && let Some(metadata) = line.strip_prefix("meta\t") {
+                let mut parts = metadata.splitn(2, '\t');
+                match parts.next() {
+                    Some("scan_policy") => {
                         if policy_seen || parts.next() != Some("1") {
                             return Err(invalid_scan_policy());
                         }
                         policy_seen = true;
-                        continue;
                     }
-                    (Some("meta"), Some("exclude_name")) => {
+                    Some("exclude_name") => {
                         let Some(value) = parts.next() else {
                             return Err(invalid_scan_policy());
                         };
                         exclusions_seen = true;
                         policy_options =
                             policy_options.exclude_name(unescape_metadata_value(value));
-                        continue;
+                    }
+                    Some("root") => {
+                        if let Some(value) = parts.next() {
+                            root_path = Some(PathBuf::from(unescape_metadata_value(value)));
+                        }
                     }
                     _ => {}
                 }
-                if let Some(root) = parse_root_metadata_record(&line) {
-                    root_path = Some(root);
-                    continue;
-                }
-                if is_metadata_record(&line) {
-                    continue;
-                }
+                continue;
             }
-            memory.upsert_file(parse_index_record(&line, has_header));
+            files.push(parse_index_record(&line, has_header));
         }
 
         if exclusions_seen && !policy_seen {
@@ -259,7 +401,7 @@ impl FileIndexStore {
 
         Ok(Self {
             path: path.to_owned(),
-            memory,
+            files: SnapshotFiles::Ordered(ordered_files(files)),
             root_path,
             scan_policy: policy_seen.then_some(policy_options),
         })
@@ -296,7 +438,7 @@ impl FileIndexStore {
 
     #[must_use]
     pub fn all_files(&self) -> Vec<IndexedFile> {
-        self.memory.all_files()
+        self.iter_files().cloned().collect()
     }
 
     /// Borrows records in normalized path order without cloning the snapshot.
@@ -304,22 +446,61 @@ impl FileIndexStore {
     pub fn iter_files(
         &self,
     ) -> impl DoubleEndedIterator<Item = &IndexedFile> + ExactSizeIterator + '_ {
-        self.memory.iter_files()
+        match &self.files {
+            SnapshotFiles::Ordered(files) => SnapshotIter::Ordered(files.iter()),
+            SnapshotFiles::Editable(store) => SnapshotIter::Editable(store.files.iter()),
+        }
     }
 
     #[must_use]
     pub fn file_count(&self) -> usize {
-        self.memory.file_count()
+        match &self.files {
+            SnapshotFiles::Ordered(files) => files.len(),
+            SnapshotFiles::Editable(store) => store.file_count(),
+        }
     }
 
     #[must_use]
     pub fn total_size_bytes(&self) -> u64 {
-        self.memory.total_size_bytes()
+        self.iter_files().map(|file| file.size_bytes).sum()
+    }
+
+    /// Estimates retained heap storage, excluding allocator overhead and the
+    /// inline store. Path IDs own exact-sized strings. Policy names are exposed
+    /// only as slices, so their spare capacity and tree nodes are estimated.
+    #[must_use]
+    pub fn estimated_heap_bytes(&self) -> usize {
+        let records = match &self.files {
+            SnapshotFiles::Ordered(files) => {
+                files.capacity().saturating_mul(size_of::<IndexedFile>())
+            }
+            SnapshotFiles::Editable(store) => tree_bytes::<ByPath>(store.file_count()),
+        };
+        let mut bytes = records.saturating_add(self.path.capacity());
+        if let Some(root) = &self.root_path {
+            bytes = bytes.saturating_add(root.capacity());
+        }
+        if let Some(policy) = &self.scan_policy {
+            let mut count = 0;
+            for name in policy.excluded_names() {
+                count += 1;
+                bytes = bytes.saturating_add(name.len().saturating_mul(2).max(8));
+            }
+            bytes = bytes.saturating_add(tree_bytes::<String>(count));
+        }
+        self.iter_files().fold(bytes, |total, file| {
+            total.saturating_add(file.relative_path.as_normalized().len())
+        })
+    }
+
+    /// Borrows filename matches in path order, without scanning past a caller's limit.
+    pub fn matching_files(&self, query: &str) -> impl Iterator<Item = &IndexedFile> + '_ + use<'_> {
+        self.iter_files().filter(name_filter(query))
     }
 
     #[must_use]
     pub fn search_by_name(&self, query: &str) -> Vec<IndexedFile> {
-        self.memory.search_by_name(query)
+        self.matching_files(query).cloned().collect()
     }
 }
 
@@ -365,15 +546,39 @@ impl<'a> FileIndexWriter<'a> {
     }
 
     pub fn upsert_file(&mut self, file: IndexedFile) {
-        self.store.memory.upsert_file(file);
+        if let SnapshotFiles::Ordered(files) = &mut self.store.files {
+            if files
+                .last()
+                .is_none_or(|last| compare_paths(last, &file).is_lt())
+            {
+                files.push(file);
+                return;
+            }
+            if let Ok(index) = files.binary_search_by(|other| compare_paths(other, &file)) {
+                files[index] = file;
+                return;
+            }
+        }
+        self.store.files.editable().upsert_file(file);
     }
 
     pub fn replace_all(&mut self, files: Vec<IndexedFile>) {
-        self.store.memory.replace_all(files);
+        self.store.files = SnapshotFiles::Ordered(ordered_files(files));
     }
 
     pub fn remove_path(&mut self, path: &PathId) {
-        self.store.memory.remove_path(path);
+        if let SnapshotFiles::Ordered(files) = &mut self.store.files {
+            let Ok(index) = files.binary_search_by(|file| {
+                file.relative_path.as_normalized().cmp(path.as_normalized())
+            }) else {
+                return;
+            };
+            if index + 1 == files.len() {
+                files.pop();
+                return;
+            }
+        }
+        self.store.files.editable().remove_path(path);
     }
 
     pub fn set_root_path(&mut self, root_path: impl AsRef<Path>) {
@@ -418,13 +623,19 @@ impl<'a> FileIndexWriter<'a> {
                     write_metadata_record(&mut output, "exclude_name", name)?;
                 }
             }
-            for file in self.store.memory.files.values() {
+            for file in self.store.iter_files() {
+                // v1 stores unescaped paths and reads CRLF as a single delimiter.
+                let path = file.relative_path.as_normalized();
+                if path.contains('\n') || path.ends_with('\r') {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "file path cannot be represented in a v1 index",
+                    ));
+                }
                 writeln!(
                     output,
                     "{}\t{}\t{}",
-                    file.size_bytes,
-                    file.modified_unix_seconds,
-                    file.relative_path.as_normalized()
+                    file.size_bytes, file.modified_unix_seconds, path
                 )?;
             }
             #[cfg(test)]
@@ -551,20 +762,6 @@ fn invalid_scan_policy() -> io::Error {
         io::ErrorKind::InvalidData,
         "invalid or unsupported scan policy metadata",
     )
-}
-
-fn is_metadata_record(line: &str) -> bool {
-    line.starts_with("meta\t")
-}
-
-fn parse_root_metadata_record(line: &str) -> Option<PathBuf> {
-    let mut parts = line.splitn(3, '\t');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some("meta"), Some("root"), Some(value)) => {
-            Some(PathBuf::from(unescape_metadata_value(value)))
-        }
-        _ => None,
-    }
 }
 
 fn write_metadata_record(output: &mut impl Write, key: &str, value: &str) -> io::Result<()> {

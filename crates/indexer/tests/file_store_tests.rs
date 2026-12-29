@@ -2,7 +2,215 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ai_file_search_core::PathId;
-use ai_file_search_indexer::{FileIndexStore, FileIndexWriter, IndexWriterGuard, IndexedFile};
+use ai_file_search_indexer::{
+    FileIndexStore, FileIndexWriter, IndexWriterGuard, IndexedFile, MemoryIndexStore, ScanOptions,
+};
+
+#[test]
+fn unrepresentable_record_cannot_replace_a_valid_snapshot() {
+    let fixture = TestDir::new("unsafe-v1-paths");
+    let path = fixture.path().join("index");
+    let mut guard = IndexWriterGuard::acquire(&path).unwrap();
+    let mut writer = FileIndexWriter::new(&mut guard);
+    writer.replace_all(vec![indexed_file("valid", 1, 1)]);
+    writer.save().unwrap();
+    let bytes = fs::read(&path).unwrap();
+    for invalid in ["first\nsecond", "suffix\r"] {
+        writer.replace_all(vec![indexed_file(invalid, 1, 1)]);
+        assert_eq!(
+            writer.save().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn ordered_replacement_reuses_storage_and_budgets_spare_capacity() {
+    let fixture = TestDir::new("ordered-storage");
+    let index_path = fixture.path().join("index.txt");
+    let mut guard = IndexWriterGuard::acquire(&index_path).unwrap();
+    let index_bytes = guard.index_path().as_os_str().len();
+    let mut writer = FileIndexWriter::new(&mut guard);
+    let empty = writer.estimated_heap_bytes();
+    assert!(empty >= index_bytes);
+    let mut files = Vec::with_capacity(512);
+    files.push(indexed_file("a/one.txt", 7, 2));
+    files.push(indexed_file("b/\u{6587}.txt", 4, 3));
+    let first = files.as_ptr();
+    let expected = empty
+        + files.capacity() * size_of::<IndexedFile>()
+        + "a/one.txt".len()
+        + "b/\u{6587}.txt".len();
+    writer.replace_all(files);
+
+    assert!(std::ptr::eq(first, writer.iter_files().next().unwrap()));
+    assert_eq!(writer.estimated_heap_bytes(), expected);
+    assert_eq!(writer.total_size_bytes(), 11);
+    writer.set_root_path("workspace");
+    let rooted = writer.estimated_heap_bytes();
+    assert!(rooted >= expected + "workspace".len());
+    let name = "excluded".repeat(128);
+    writer.set_scan_policy(ScanOptions::default().exclude_name(&name).exclude_name(""));
+    assert!(writer.estimated_heap_bytes() >= rooted + name.len() + 2 * size_of::<String>());
+    writer.save().unwrap();
+    let reopened = FileIndexStore::open(&index_path).unwrap();
+    assert_eq!(reopened.all_files(), writer.all_files());
+    assert!(reopened.estimated_heap_bytes() >= name.len() + 2 * size_of::<IndexedFile>());
+    assert!(reopened.estimated_heap_bytes() < writer.estimated_heap_bytes());
+}
+
+#[test]
+fn ordered_duplicate_runs_keep_last_metadata_before_middle_removal() {
+    let fixture = TestDir::new("ordered-runs");
+    let index_path = fixture.path().join("index.txt");
+    fs::write(
+        &index_path,
+        "aifs-index-v1\n1\t8\ta\n2\t7\t./a\n3\t6\ta\n4\t5\tb\n5\t4\tc\n6\t3\tc",
+    )
+    .unwrap();
+    let mut guard = IndexWriterGuard::acquire(&index_path).unwrap();
+    let mut writer = FileIndexWriter::open(&mut guard).unwrap();
+    assert_eq!(writer.file_count(), 3);
+    assert_eq!(writer.total_size_bytes(), 13);
+    assert_eq!(writer.iter_files().nth(1), Some(&indexed_file("b", 4, 5)));
+    writer.remove_path(&PathId::from_user_path("b"));
+    assert_eq!(writer.total_size_bytes(), 9);
+    let mut remaining = writer.iter_files();
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining.next_back(), Some(&indexed_file("c", 6, 3)));
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining.next(), Some(&indexed_file("a", 3, 6)));
+    assert_eq!(remaining.len(), 0);
+}
+
+#[test]
+fn unsorted_batches_keep_last_normalized_record_and_support_point_edits() {
+    let fixture = TestDir::new("batch-and-point-edits");
+    let index_path = fixture.path().join("index.txt");
+    let mut guard = IndexWriterGuard::acquire(&index_path).unwrap();
+    let mut writer = FileIndexWriter::new(&mut guard);
+    let mut memory = MemoryIndexStore::new();
+    let files = vec![
+        indexed_file("z", 1, 11),
+        indexed_file("d\\a", 100, 50),
+        indexed_file("d/./a", 200, 51),
+        indexed_file("b", 2, 12),
+        indexed_file("./z", 3, 13),
+        indexed_file("d//a", 4, 14),
+    ];
+    memory.replace_all(files.clone());
+    writer.replace_all(files);
+    let expected = vec![
+        indexed_file("b", 2, 12),
+        indexed_file("d/a", 4, 14),
+        indexed_file("z", 3, 13),
+    ];
+    assert_eq!(writer.all_files(), expected);
+    assert_eq!(memory.all_files(), expected);
+    assert_eq!(writer.total_size_bytes(), 9);
+
+    for file in [
+        indexed_file("d\\a", 5, 15),
+        indexed_file("zz", 6, 16),
+        indexed_file("a", 7, 17),
+        indexed_file("b", 8, 18),
+    ] {
+        memory.upsert_file(file.clone());
+        writer.upsert_file(file);
+    }
+    for path in ["absent", "d/./a"] {
+        let id = PathId::from_user_path(path);
+        memory.remove_path(&id);
+        writer.remove_path(&id);
+    }
+    let expected = vec![
+        indexed_file("a", 7, 17),
+        indexed_file("b", 8, 18),
+        indexed_file("z", 3, 13),
+        indexed_file("zz", 6, 16),
+    ];
+    assert_eq!(memory.all_files(), expected);
+    assert_eq!(writer.all_files(), expected);
+    assert_eq!(writer.total_size_bytes(), 24);
+    assert_eq!(writer.iter_files().next_back(), expected.last());
+    writer.save().unwrap();
+    assert_eq!(
+        FileIndexStore::open(&index_path).unwrap().all_files(),
+        expected
+    );
+    writer.replace_all(Vec::new());
+    assert_eq!(writer.iter_files().len(), 0);
+    assert_eq!(writer.total_size_bytes(), 0);
+}
+
+#[test]
+fn lazy_matches_borrow_records_in_order_and_do_not_borrow_the_query() {
+    let fixture = TestDir::new("borrowed-matches");
+    let index_path = fixture.path().join("index.txt");
+    fs::write(&index_path, "a/Report.txt\nb/REPORT.csv\nreport/miss\n").unwrap();
+    let store = FileIndexStore::open(&index_path).unwrap();
+    let matches = store.matching_files(&String::from("pOrT"));
+    let mut limited = matches.take(1);
+    let first = limited.next().unwrap();
+    assert!(std::ptr::eq(first, store.iter_files().next().unwrap()));
+    assert_eq!(limited.next(), None);
+    assert_eq!(store.matching_files("report").count(), 2);
+    assert_eq!(store.matching_files("").count(), store.file_count());
+    assert_eq!(store.matching_files("report/").count(), 0);
+}
+
+#[test]
+fn matching_agrees_with_whole_filename_lowercase_for_ascii_and_unicode() {
+    let fixture = TestDir::new("lowercase-parity");
+    let index_path = fixture.path().join("index.txt");
+    // Kelvin sign lowercases to ASCII, dotted I expands, sigma depends on context.
+    let names = [
+        "K.TXT",
+        "a/\u{212a}.txt",
+        "b/\u{130}.txt",
+        "c/\u{39f}\u{3a3}",
+        "d/\u{39f}\u{3a3}A",
+        "\u{6587}/MiXeD.TXT",
+        "k.txt/no-match",
+    ];
+    fs::write(&index_path, names.join("\n")).unwrap();
+    let store = FileIndexStore::open(&index_path).unwrap();
+    let mut memory = MemoryIndexStore::new();
+    memory.replace_all(store.all_files());
+    for query in [
+        "",
+        "K",
+        "\u{212a}",
+        "I",
+        "i\u{307}",
+        "\u{3c2}",
+        "\u{3c3}",
+        "\u{39f}\u{3a3}",
+        ".TxT",
+        "mixed",
+        "\u{6587}",
+        "longer than all file names",
+    ] {
+        let lower = query.to_lowercase();
+        let expected = store
+            .iter_files()
+            .filter(|file| {
+                let name = file
+                    .relative_path
+                    .as_normalized()
+                    .rsplit('/')
+                    .next()
+                    .unwrap();
+                name.to_lowercase().contains(&lower)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(store.matching_files(query).collect::<Vec<_>>(), expected);
+        let owned = expected.into_iter().cloned().collect::<Vec<_>>();
+        assert_eq!(store.search_by_name(query), owned, "{query:?}");
+        assert_eq!(memory.search_by_name(query), owned, "{query:?}");
+    }
+}
 
 #[test]
 fn finds_saved_file_after_reopening_store() {

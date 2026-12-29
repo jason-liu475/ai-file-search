@@ -22,3 +22,6 @@ ai-file-search-platform = { path = "../platform" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

@@ -35,3 +35,5 @@ jobs:
         run: cargo +1.96.0 clippy --workspace --all-targets --locked -- -D warnings
       - name: Workspace Tests
         run: cargo +1.96.0 test --workspace --locked
+      - name: Scheduled publication over native IPC
+        run: cargo +1.96.0 test --locked -p ai-file-search-daemon --test managed_transport_tests managed_auto_refresh_publishes_and_replaces_cached_reads -- --ignored --exact

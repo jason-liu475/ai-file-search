@@ -115,6 +115,9 @@ impl Scanner {
         artifacts: Option<&IndexArtifacts>,
         files: &mut Vec<IndexedFile>,
     ) -> io::Result<()> {
+        // Most directories have no index or runtime artifacts. Check their
+        // parents once per directory instead of for every regular file.
+        let local = artifacts.filter(|artifacts| artifacts.has_parent(directory));
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let path = entry.path();
@@ -125,11 +128,11 @@ impl Scanner {
                     self.scan_directory(root, &path, artifacts, files)?;
                 }
             } else if file_type.is_file() {
-                if artifacts.is_some_and(|artifacts| artifacts.excludes(&path)) {
+                if local.is_some_and(|artifacts| artifacts.excludes(&path)) {
                     continue;
                 }
                 let metadata = entry.metadata()?;
-                let relative_path = relative_path(root, &path);
+                let relative_path = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
                 files.push(IndexedFile {
                     relative_path: PathId::from_user_path(&relative_path),
                     size_bytes: metadata.len(),
@@ -172,6 +175,15 @@ impl IndexArtifacts {
         }
     }
 
+    fn has_parent(&self, directory: &Path) -> bool {
+        self.index.parent() == Some(directory)
+            || self.lock.parent() == Some(directory)
+            || self
+                .runtime_artifacts
+                .iter()
+                .any(|path| path.parent() == Some(directory))
+    }
+
     fn excludes(&self, path: &Path) -> bool {
         if path == self.index || path == self.lock || self.runtime_artifacts.contains(path) {
             return true;
@@ -210,13 +222,4 @@ fn modified_unix_seconds(metadata: &fs::Metadata) -> u64 {
         .ok()
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |duration| duration.as_secs())
-}
-
-fn relative_path(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .components()
-        .collect::<PathBuf>()
-        .to_string_lossy()
-        .into_owned()
 }

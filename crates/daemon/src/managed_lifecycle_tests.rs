@@ -144,9 +144,15 @@ async fn managed_ping_reports_identity_without_changing_direct_ping() {
         .write_all(b"{\"id\":1,\"method\":\"ping\"}\n")
         .await
         .unwrap();
-    let status = handle_managed_connection(&mut guard, server, &identity, &[])
-        .await
-        .unwrap();
+    let status = handle_managed_connection(
+        &mut guard,
+        server,
+        &identity,
+        &[],
+        &mut ManagedSession::new(None, None),
+    )
+    .await
+    .unwrap();
     assert_eq!(status, StreamStatus::ClientDisconnected);
     let mut response = String::new();
     client.read_to_string(&mut response).await.unwrap();
@@ -174,9 +180,15 @@ async fn targeted_shutdown_rejects_mismatched_identity_without_releasing_writer(
     );
     client.write_all(request.as_bytes()).await.unwrap();
     assert_eq!(
-        handle_managed_connection(&mut guard, server, &identity, &[])
-            .await
-            .unwrap(),
+        handle_managed_connection(
+            &mut guard,
+            server,
+            &identity,
+            &[],
+            &mut ManagedSession::new(None, None)
+        )
+        .await
+        .unwrap(),
         StreamStatus::ClientDisconnected
     );
     let mut response = String::new();
@@ -199,9 +211,15 @@ async fn valid_shutdown_is_honored_when_response_reader_disconnects() {
     client.write_all(request.as_bytes()).await.unwrap();
     drop(client);
     assert_eq!(
-        handle_managed_connection(&mut guard, server, &identity, &[])
-            .await
-            .unwrap(),
+        handle_managed_connection(
+            &mut guard,
+            server,
+            &identity,
+            &[],
+            &mut ManagedSession::new(None, None)
+        )
+        .await
+        .unwrap(),
         StreamStatus::ShutdownRequested
     );
 }
@@ -224,10 +242,16 @@ async fn incomplete_managed_request_cannot_run_a_write_or_release_writer() {
         .unwrap();
     drop(client);
     assert_eq!(
-        handle_managed_connection(&mut guard, server, &identity, &[])
-            .await
-            .unwrap_err()
-            .kind(),
+        handle_managed_connection(
+            &mut guard,
+            server,
+            &identity,
+            &[],
+            &mut ManagedSession::new(None, None)
+        )
+        .await
+        .unwrap_err()
+        .kind(),
         io::ErrorKind::InvalidData
     );
     assert_eq!(fs::read(&fixture.index).unwrap(), before);

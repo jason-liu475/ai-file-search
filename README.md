@@ -18,9 +18,9 @@ Implemented prototype slices include the Rust core/scanner, in-memory and stream
 
 The CLI and local daemon are usable for experiments. They are not yet a production desktop app or an authenticated AI data-access boundary.
 
-Automatic refresh is configuration-only at commit `fd2f6a9`: `--auto-refresh-seconds` is parsed and recorded, but `service-run` does not schedule scans yet. Use manual `refresh` until runtime implementation and acceptance tests are complete.
+The managed daemon supports **experimental, opt-in automatic refresh** and bounded warm reads for `search` and `stats`. The default is still manual refresh. A full scan blocks requests, including health checks and shutdown.
 
-The [reviewed automatic-refresh design](docs/superpowers/specs/2026-07-10-service-auto-refresh-design.md) and [implementation plan](docs/superpowers/plans/2026-07-10-service-auto-refresh.md) separate configuration, scan-policy persistence, writer isolation, streaming publication/loading, borrowed comparison and managed lifecycle/endpoint safeguards from pending scheduling and platform/performance gates.
+See the [automatic-refresh design](docs/superpowers/specs/2026-07-10-service-auto-refresh-design.md) and [implementation and local benchmark results](docs/superpowers/plans/2026-07-10-service-auto-refresh.md#local-release-measurements). Cross-platform performance budgets remain open.
 
 ## Quick Start
 
@@ -123,9 +123,10 @@ echo '{"id":1,"method":"methods","params":{}}' | cargo run -p ai-file-search-dae
 Run the daemon as a user-level background service:
 
 ```powershell
-cargo run -p ai-file-search-daemon -- service start ./tmp-index.txt
+cargo run -p ai-file-search-daemon -- service start ./tmp-index.txt --auto-refresh-seconds 300
 $service = cargo run -p ai-file-search-daemon -- service status --json | ConvertFrom-Json
 '{"id":1,"method":"stats","params":{}}' | cargo run -p ai-file-search-daemon -- ipc-request $service.endpoint
+'{"id":2,"method":"refresh_status","params":{}}' | cargo run -p ai-file-search-daemon -- ipc-request $service.endpoint
 cargo run -p ai-file-search-daemon -- service stop
 ```
 
@@ -175,7 +176,7 @@ Current behavior:
 - Service-management health/shutdown transactions have a 5-second total connect/write/read budget and a 1 MiB response cap. Health uses parsed response identity, not string matching. The startup readiness loop has a 2-second total budget; timeouts or identity mismatches never authorize replacement of a live instance.
 - Persistent `<state-filename>.startup.lock` and `<state-filename>.instance.lock` distinguish coordinated state transitions from the child lifetime. Do not unlink these files to clear contention. Matching index/endpoint/interval returns the existing instance; changing configuration requires stop/start. CLI stop verifies the persisted child-generated `instance_id` and startup timestamp, waits for instance/index release and removes only matching state, never killing a saved PID. Legacy state without `instance_id` remains readable but cannot claim a newer managed instance by PID alone.
 - `service status --json` reports `running`, `stopped`, `starting`, `unresponsive`, `stale`, or `error`. Malformed/unreadable state is an explicit error. State files have a 64 KiB serialized limit and are exclusively created, flushed/synced and atomically replaced; failed publication preserves old bytes and reaps only the newly spawned child.
-- `--auto-refresh-seconds` accepts `30..=86400` and appears in service status only when configured. It currently records configuration only; it does not run automatic refresh.
+- `--auto-refresh-seconds` accepts `30..=86400`. The first attempt waits one period after binding. Each automatic success or failure and each successful manual `refresh`/`reindex` starts a new full wait from completion. Missed intervals do not accumulate. Stop and restart to change the interval or omit it to disable scheduling.
 - `ai-file-search-daemon service start` requires an index file with stored root metadata; `index_status`, `refresh`, and `reindex` reject explicit roots that differ from that stored root.
 - `--exclude-name <name>` can be repeated on scanning commands to skip directories with an exact file name match, such as `node_modules`, `.git`, or `target`.
 - For indices built by this version, `refresh`/`status` and JSON-RPC `refresh`/`reindex`/`index_status` inherit stored exclusions when omitted. Explicit exclusions must match the stored set; a mismatch fails before scanning or rewriting the index. Stop any service before explicitly rebuilding its index.
@@ -184,7 +185,7 @@ Current behavior:
 - `<index-filename>.lock` remains beside the index after exit. Do not delete it to clear contention: the OS releases ownership when the process exits. Scanning excludes this index, its lock and its adjacent `.<index-filename>.aifs-tmp-*` publication namespace, not arbitrary `.tmp` files.
 - Snapshot save streams into an exclusively created same-directory temporary file, flushes/syncs/closes it, then replaces the destination without deleting the old index first. A failure before replacement preserves the old bytes and cleans only this attempt's temporary file. A crash can leave a reserved temporary artifact; it is not indexed or reused.
 - Managed RPC scans also exclude the actual service-state file, its startup/instance locks, the Unix endpoint ownership lock, and each artifact's adjacent `.<filename>.aifs-tmp-*` publication namespace, including a relative `AIFS_SERVICE_STATE` resolved at startup and explicitly forwarded to the child. This is path-scoped, not a generic `service-state.json` or `.tmp` filter. Direct/stdio/manual IPC calls have no managed-state context and do not guess which user files to hide.
-- Manual `refresh`/`reindex` still publish explicitly even with zero file changes. The shared refresh operation has a tested conditional-publication mode for the future scheduler, but no automatic timer is connected yet. `index_status` uses the same scan/compare path and never publishes.
+- Automatic refresh rechecks the configured root and saved exclusions, scans once, and publishes only changed metadata. Failed attempts retain the last successful index. Manual `refresh`/`reindex` publish even with zero changes. `index_status` scans without publishing. A path containing LF or ending in CR cannot round-trip in v1 and prevents publication.
 
 ## JSON-RPC Methods
 
@@ -193,6 +194,7 @@ The daemon serves newline-delimited JSON-RPC-like requests over stdio and platfo
 ```text
 methods  -> returns protocol version and available method names
 ping     -> returns {"status":"ok"}
+refresh_status -> no params; reports automatic attempts without opening the index or scanning
 index_status -> params {"root":"optional with stored root metadata (if supplied, must match); otherwise required","exclude_names":["optional"]}; returns needs_refresh and change counts without saving
 refresh  -> params {"root":"optional; must match stored root","exclude_names":["optional"]}
 reindex  -> alias of refresh
@@ -203,15 +205,29 @@ shutdown -> asks the daemon to stop
 
 Managed `ping` adds `result.service` with PID, index path, endpoint, configured interval, startup timestamp and `instance_id`. The service CLI verifies it against advisory state. Managed `shutdown` optionally accepts that identity as `params.service` and rejects a mismatched target, including a previous instance generation with the same PID/configuration. The generation identifier is not an authentication secret or protection from arbitrary same-user code. Direct/stdio/manual IPC ping remains unchanged.
 
+`refresh_status` returns `{"enabled":false}` outside a configured managed service. Otherwise it reports `enabled`, `auto_refresh_seconds`, `outcome` (`never`, `updated`, `unchanged` or `failed`), `last_attempt_unix_seconds`, `last_success_unix_seconds`, `summary` and a bounded `error` category. Missing values are null. Only automatic attempts update the record. Restarting clears it.
+
+## Managed Read Performance
+
+- Recent reads reuse a sorted snapshot up to an estimated 16 MiB of heap. After 15 seconds without a query it is dropped at the next service-loop opportunity. Scans release it first. Each read checks index metadata for ordinary external changes. This does not support noncooperating writers.
+- Above the budget, retain global totals, up to 1,024 leading records (256 KiB of paths), and a 256 KiB table of three-byte filename fragments. A missing fragment proves no match. The ordered prefix can answer only a complete requested page. All other searches load the full index. Short queries and common fragments may require that fallback.
+- The budget limits retained data, not peak process memory. First reads still parse the text index. The benchmark uses an isolated managed process and checks response counts. Use `real` instead of `metadata` to create actual files and measure no-change scans and explicit saves.
+
+```powershell
+cargo build --release --workspace --locked --bins --examples
+$env:AIFS_BENCH_TAIL = '1'
+.\target\release\examples\managed_bench.exe .\target\release\ai-file-search-daemon.exe 100000 40 metadata
+```
+
 ## MVP Limitations
 
 - The persistent store is a simple versioned text file, not SQLite, Tantivy, or an external database.
 - Search is file-name substring search only.
 - File watching and true incremental updates are not implemented yet; `index_status` and `refresh` currently perform full rescans.
-- Automatic refresh scheduling is not implemented yet. `index_status` is a full scan, not a cheap health check; calling it and then `refresh` performs two scans.
+- `index_status` is a full scan. Calling it and then `refresh` performs two scans. Use `refresh_status` for the latest automatic outcome.
 - Legacy scan policy is unknown until an explicit rebuild. Older readers can query new metadata, but older writers drop policy records; do not mix old and new writers. Malformed or unsupported policy metadata is rejected without changing the file.
 - Full scans and parsed indices still use O(N) metadata memory. Loading reuses one line buffer, save streams borrowed records, and CLI/RPC refresh comparison merges ordered borrowed records without cloning the saved snapshot or constructing extra path maps. Parsed metadata, candidate scan records and the longest input record still contribute to peak memory. Actual process-memory, latency and cross-platform performance budgets have not been validated.
-- `stats` avoids rescanning the filesystem root, but currently still loads and parses the entire saved index; it is not a constant-time metadata lookup.
+- `stats` avoids a filesystem rescan but still loads the saved index on a cold read or outside the managed service.
 - Writer locking resolves existing index paths and canonical parents of new paths, including supported relative/absolute and parent-symlink aliases. Hard-link index aliases, older/noncooperating writers, network-filesystem guarantees, and hostile directories are unsupported. Keep index/state/endpoint files in a trusted user-controlled directory; a cooperative lock is not authorization.
 - New Unix lock/publication files request mode `0600`; Windows files inherit the destination directory ACL. No custom Windows file ACL or preservation of an old file-specific ACL is promised. Native Windows/Linux/macOS tests cover normal publication, writer contention and concurrent readers; physical power-loss durability is not tested.
 - OS service installation, start-on-login, per-application authentication and read-only AI-client authorization are not implemented yet. Endpoint ACLs/private directories separate ordinary OS users; arbitrary code running as the same user and privileged administrators are outside that boundary. Keep index/state directories trusted.

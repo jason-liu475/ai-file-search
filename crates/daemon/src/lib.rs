@@ -1,4 +1,6 @@
 mod bounded_io;
+mod managed;
+mod scheduler;
 pub mod service;
 
 #[cfg(unix)]
@@ -20,6 +22,7 @@ use ai_file_search_indexer::{
     Scanner,
 };
 use ai_file_search_protocol::{Request, Response};
+use managed::{AutoScope, ManagedSession, QueryCache};
 use serde_json::json;
 use service::{
     DEFAULT_ENDPOINT, SERVICE_STATE_ENV, ServiceCoordination, ServiceInstanceGuard, ServiceState,
@@ -434,7 +437,10 @@ fn resolve_index_path(index_path: &str) -> Result<PathBuf, CliResult> {
     })
 }
 
-fn validate_index_root_metadata(index_path: &Path, auto_refresh: bool) -> Result<(), CliResult> {
+fn validate_index_root_metadata(
+    index_path: &Path,
+    auto_refresh: bool,
+) -> Result<Option<AutoScope>, CliResult> {
     let store = FileIndexStore::open(index_path).map_err(|error| CliResult {
         exit_code: 1,
         stdout: String::new(),
@@ -448,16 +454,16 @@ fn validate_index_root_metadata(index_path: &Path, auto_refresh: bool) -> Result
             .to_owned(),
     })?;
     if !auto_refresh {
-        return Ok(());
+        return Ok(None);
     }
 
-    if store.scan_policy().is_none() {
+    let Some(policy) = store.scan_policy() else {
         return Err(CliResult {
             exit_code: 1,
             stdout: String::new(),
             stderr: "index scan policy missing: rebuild with ai-file-search index <root> <index-file> [--exclude-name <name>] before enabling auto refresh\n".to_owned(),
         });
-    }
+    };
     if !root.is_absolute() {
         return Err(CliResult {
             exit_code: 1,
@@ -477,7 +483,10 @@ fn validate_index_root_metadata(index_path: &Path, auto_refresh: bool) -> Result
             stderr: "index root is not a directory\n".to_owned(),
         });
     }
-    Ok(())
+    Ok(Some(AutoScope {
+        root,
+        policy: policy.clone(),
+    }))
 }
 
 fn service_running_result(state: &ServiceState) -> CliResult {
@@ -769,6 +778,11 @@ pub async fn service_run(
     endpoint: &str,
     auto_refresh_seconds: Option<u64>,
 ) -> i32 {
+    if auto_refresh_seconds.is_some_and(|seconds| {
+        !(MIN_AUTO_REFRESH_SECONDS..=MAX_AUTO_REFRESH_SECONDS).contains(&seconds)
+    }) {
+        return 2;
+    }
     let state_path = match std::path::absolute(default_state_path()) {
         Ok(path) => path,
         Err(error) => {
@@ -783,12 +797,17 @@ pub async fn service_run(
             return result.exit_code;
         }
     };
-    if auto_refresh_seconds.is_some()
-        && let Err(result) = validate_index_root_metadata(guard.index_path(), true)
-    {
-        eprint!("{}", result.stderr);
-        return result.exit_code;
-    }
+    let scope = if auto_refresh_seconds.is_some() {
+        match validate_index_root_metadata(guard.index_path(), true) {
+            Ok(scope) => scope,
+            Err(result) => {
+                eprint!("{}", result.stderr);
+                return result.exit_code;
+            }
+        }
+    } else {
+        None
+    };
     let instance = match ServiceInstanceGuard::acquire(&state_path) {
         Ok(instance) => instance,
         Err(error) => {
@@ -816,6 +835,7 @@ pub async fn service_run(
         &identity,
         &instance.artifact_paths(),
         &state_path,
+        scope,
     )
     .await;
     // Release the index before instance ownership: absence of instance ownership
@@ -835,13 +855,13 @@ async fn handle_managed_connection<S>(
     mut stream: S,
     identity: &ServiceState,
     artifacts: &[PathBuf],
+    session: &mut ManagedSession,
 ) -> io::Result<StreamStatus>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let line = bounded_io::read_request(&mut stream).await?;
-    let request = Request::from_json_line(&line);
-    let outcome = match request {
+    let outcome = match Request::from_json_line(&line) {
         Ok(request) if request.method == "ping" => HandlerOutcome {
             response: Response::success(
                 request.id,
@@ -861,10 +881,14 @@ where
                 shutdown_requested: false,
             }
         }
-        _ => {
-            let index_path = guard.index_path().to_path_buf();
-            handle_json_request_with_guard(&index_path, &line, Some(guard), artifacts)
-        }
+        Ok(request) => dispatch(
+            &identity.index_path,
+            &request,
+            Some(guard),
+            artifacts,
+            Some(session),
+        ),
+        Err(error) => invalid_request(&error),
     };
     let written = bounded_io::write_response(&mut stream, &outcome.response.to_json_line()).await;
     if outcome.shutdown_requested {
@@ -880,11 +904,16 @@ async fn serve_managed_ipc(
     identity: &ServiceState,
     artifacts: &[PathBuf],
     _state_path: &Path,
+    scope: Option<AutoScope>,
 ) -> io::Result<()> {
     let endpoint = pipe_name(&identity.endpoint);
     let mut pending = ai_file_search_platform::create_private_pipe(&endpoint, true)?;
+    let mut session = ManagedSession::new(identity.auto_refresh_seconds, scope);
     loop {
-        if let Err(error) = pending.connect().await {
+        if let Err(error) = session
+            .next_connection(guard, artifacts, pending.connect())
+            .await
+        {
             if error.kind() == io::ErrorKind::Interrupted {
                 tokio::task::yield_now().await;
                 continue;
@@ -907,7 +936,7 @@ async fn serve_managed_ipc(
         let next = ai_file_search_platform::create_private_pipe(&endpoint, false)?;
         let connected = std::mem::replace(&mut pending, next);
         if matches!(
-            handle_managed_connection(guard, connected, identity, artifacts).await,
+            handle_managed_connection(guard, connected, identity, artifacts, &mut session).await,
             Ok(StreamStatus::ShutdownRequested)
         ) {
             return Ok(());
@@ -921,15 +950,24 @@ async fn serve_managed_ipc(
     identity: &ServiceState,
     artifacts: &[PathBuf],
     state_path: &Path,
+    scope: Option<AutoScope>,
 ) -> io::Result<()> {
     let (endpoint_guard, listener) =
         unix_endpoint::EndpointGuard::bind(Path::new(&identity.endpoint), state_path).await?;
     let mut runtime_artifacts = artifacts.to_vec();
     runtime_artifacts.extend(endpoint_guard.artifact_paths());
+    let mut session = ManagedSession::new(identity.auto_refresh_seconds, scope);
     loop {
-        let (stream, _) = accept_with_retry(|| listener.accept()).await?;
+        let (stream, _) = session
+            .next_connection(
+                guard,
+                &runtime_artifacts,
+                accept_with_retry(|| listener.accept()),
+            )
+            .await?;
         if matches!(
-            handle_managed_connection(guard, stream, identity, &runtime_artifacts).await,
+            handle_managed_connection(guard, stream, identity, &runtime_artifacts, &mut session)
+                .await,
             Ok(StreamStatus::ShutdownRequested)
         ) {
             return Ok(());
@@ -981,49 +1019,63 @@ fn handle_json_request_with_guard(
     guard: Option<&mut IndexWriterGuard>,
     runtime_artifacts: &[PathBuf],
 ) -> HandlerOutcome {
-    let request = match Request::from_json_line(line) {
-        Ok(request) => request,
-        Err(error) => {
-            return HandlerOutcome {
-                response: Response::error(0, format!("invalid request: {error}")),
-                shutdown_requested: false,
-            };
-        }
-    };
+    match Request::from_json_line(line) {
+        Ok(request) => dispatch(index_path, &request, guard, runtime_artifacts, None),
+        Err(error) => invalid_request(&error),
+    }
+}
 
-    match request.method.as_str() {
-        "methods" => HandlerOutcome {
-            response: method_catalog(request.id),
-            shutdown_requested: false,
-        },
-        "ping" => HandlerOutcome {
-            response: Response::success(request.id, json!({ "status": "ok" })),
-            shutdown_requested: false,
-        },
-        "index_status" => HandlerOutcome {
-            response: index_status(index_path, &request, runtime_artifacts),
-            shutdown_requested: false,
-        },
-        "shutdown" => HandlerOutcome {
-            response: Response::success(request.id, json!({ "status": "shutting_down" })),
-            shutdown_requested: true,
-        },
-        "stats" => HandlerOutcome {
-            response: stats(index_path, request.id),
-            shutdown_requested: false,
-        },
-        "refresh" | "reindex" => HandlerOutcome {
-            response: refresh(index_path, &request, guard, runtime_artifacts),
-            shutdown_requested: false,
-        },
-        "search" => HandlerOutcome {
-            response: search(index_path, &request),
-            shutdown_requested: false,
-        },
-        method => HandlerOutcome {
-            response: Response::error(request.id, format!("unknown method: {method}")),
-            shutdown_requested: false,
-        },
+fn invalid_request(error: &serde_json::Error) -> HandlerOutcome {
+    HandlerOutcome {
+        response: Response::error(0, format!("invalid request: {error}")),
+        shutdown_requested: false,
+    }
+}
+
+fn dispatch(
+    index_path: &Path,
+    request: &Request,
+    guard: Option<&mut IndexWriterGuard>,
+    runtime_artifacts: &[PathBuf],
+    mut session: Option<&mut ManagedSession>,
+) -> HandlerOutcome {
+    let id = request.id;
+    let response = match request.method.as_str() {
+        "methods" => method_catalog(id),
+        "ping" => Response::success(id, json!({"status":"ok"})),
+        "refresh_status" => Response::success(
+            id,
+            session.map_or_else(
+                || json!({"enabled":false}),
+                |state| state.scheduler.status(),
+            ),
+        ),
+        "shutdown" => Response::success(id, json!({"status":"shutting_down"})),
+        "search" | "stats" => {
+            QueryCache::answer(index_path, request, session.map(|s| &mut s.cache))
+        }
+        "index_status" | "refresh" | "reindex" => {
+            // Free the hot snapshot before opening a full scan's inputs.
+            if let Some(state) = session.as_mut() {
+                state.cache.clear();
+            }
+            if request.method == "index_status" {
+                index_status(index_path, request, runtime_artifacts)
+            } else {
+                let reply = refresh(index_path, request, guard, runtime_artifacts);
+                if reply.error.is_none()
+                    && let Some(state) = session
+                {
+                    state.scheduler.manual_success();
+                }
+                reply
+            }
+        }
+        method => Response::error(id, format!("unknown method: {method}")),
+    };
+    HandlerOutcome {
+        response,
+        shutdown_requested: request.method == "shutdown",
     }
 }
 
@@ -1040,6 +1092,10 @@ fn method_catalog(id: u64) -> Response {
                 },
                 {
                     "name": "ping",
+                    "params": {},
+                },
+                {
+                    "name": "refresh_status",
                     "params": {},
                 },
                 {
@@ -1276,25 +1332,11 @@ fn scan_options(params: &serde_json::Value) -> Result<Option<ScanOptions>, &'sta
         .map(Some)
 }
 
-fn stats(index_path: &Path, id: u64) -> Response {
-    let store = match FileIndexStore::open(index_path) {
-        Ok(store) => store,
-        Err(error) => return Response::error(id, format!("index open failed: {error}")),
-    };
-
-    Response::success(
-        id,
-        json!({
-            "files": store.file_count(),
-            "total_bytes": store.total_size_bytes(),
-        }),
-    )
-}
-
-fn search(index_path: &Path, request: &Request) -> Response {
-    let Some(query) = request.params.get("query").and_then(|query| query.as_str()) else {
-        return Response::error(request.id, "missing string param: query");
-    };
+fn search<'a>(
+    matches: impl Iterator<Item = &'a IndexedFile>,
+    request: &Request,
+    complete: bool,
+) -> Option<Response> {
     let limit = request
         .params
         .get("limit")
@@ -1302,13 +1344,7 @@ fn search(index_path: &Path, request: &Request) -> Response {
         .and_then(|limit| usize::try_from(limit).ok())
         .unwrap_or(20);
 
-    let store = match FileIndexStore::open(index_path) {
-        Ok(store) => store,
-        Err(error) => return Response::error(request.id, format!("index open failed: {error}")),
-    };
-    let files = store
-        .search_by_name(query)
-        .into_iter()
+    let files = matches
         .take(limit)
         .map(|file| {
             json!({
@@ -1319,7 +1355,15 @@ fn search(index_path: &Path, request: &Request) -> Response {
         })
         .collect::<Vec<_>>();
 
-    Response::success(request.id, json!({ "files": files }))
+    if !complete && files.len() < limit {
+        return None;
+    }
+    let mut result = serde_json::Map::new();
+    result.insert("files".into(), serde_json::Value::Array(files));
+    Some(Response::success(
+        request.id,
+        serde_json::Value::Object(result),
+    ))
 }
 
 /// Handles newline-delimited JSON-RPC requests on a bidirectional async stream.

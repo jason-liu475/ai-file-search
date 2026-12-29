@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ai_file_search_daemon::service::{SERVICE_STATE_ENV, ServiceState, write_state};
@@ -471,14 +472,20 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str) -> Self {
+        // Parallel tests can receive the same wall-clock timestamp on macOS.
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let path = if cfg!(unix) {
-            PathBuf::from("/tmp").join(format!("aifs-wo-{}-{nonce:x}", std::process::id()))
+            PathBuf::from("/tmp").join(format!("aifs-wo-{}-{nonce:x}-{seq}", std::process::id()))
         } else {
-            std::env::temp_dir().join(format!("aifs-writer-{name}-{}-{nonce}", std::process::id()))
+            std::env::temp_dir().join(format!(
+                "aifs-writer-{name}-{}-{nonce}-{seq}",
+                std::process::id()
+            ))
         };
         fs::create_dir(&path).unwrap();
         #[cfg(unix)]

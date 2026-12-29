@@ -11,7 +11,9 @@ The CLI, stdio, local IPC, and managed service use the same search semantics.
 ## Storage contract
 
 For a full rebuild or compaction, a same-directory temporary file is synced and published
-under the existing writer lock. No sidecar, memory mapping or unsafe code.
+under the existing writer lock. Queries need no sidecar, memory mapping or
+unsafe code. Windows watch mode can additionally publish an optional
+[USN checkpoint](native-watch.md#windows-ntfs-restart-recovery).
 Integers in the metadata and records use unsigned base-128 varints. Fixed-width
 integers are little endian. Strings are byte-length-prefixed UTF-8.
 

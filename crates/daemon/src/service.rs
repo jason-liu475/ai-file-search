@@ -183,6 +183,21 @@ impl Drop for StateTemporary {
     }
 }
 
+/// Uses the same collision-safe adjacent temporary namespace as service state.
+#[cfg(windows)]
+pub(crate) fn publish_checkpoint(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
+    service_ownership::validate_artifact(path)?;
+    let (mut temporary, mut file) = create_state_temp(path)?;
+    for part in parts {
+        file.write_all(part)?;
+    }
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary.path, path)?;
+    temporary.published = true;
+    Ok(())
+}
+
 fn create_state_temp(path: &Path) -> io::Result<(StateTemporary, File)> {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)

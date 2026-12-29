@@ -275,6 +275,7 @@ fn journal_ignores_unpublished_bytes_and_torn_slot_but_rejects_bad_payload() {
         guard.refresh_paths(&[path.into()], &[]).unwrap();
     }
     let mut saved = std::fs::read(&fixture.0).unwrap();
+    let newest = fixture.open().snapshot_stamp();
     assert_eq!(fixture.open().file_count(), 2);
     let mut tail = std::fs::OpenOptions::new()
         .append(true)
@@ -287,6 +288,7 @@ fn journal_ignores_unpublished_bytes_and_torn_slot_but_rejects_bad_payload() {
     torn[4096..4103].fill(0xff);
     std::fs::write(&fixture.0, torn).unwrap();
     let mut fallback = fixture.open();
+    assert!(!fallback.contains_snapshot(newest).unwrap());
     assert_eq!(fallback.file_count(), 1);
     assert_eq!(fallback.search("a", 1).unwrap().len(), 1);
     assert!(fallback.search("b", 1).unwrap().is_empty());
@@ -386,4 +388,164 @@ fn journal_compaction_keeps_last_changes_and_original_policy() {
         next.search("", 1).unwrap()[0].relative_path.as_normalized(),
         file_name(4097)
     );
+}
+
+#[test]
+fn direct_children_seek_past_large_subtrees_without_losing_adjacent_names() {
+    let fixture = TestFile::create("children-seek", 0);
+    let mut guard = IndexWriterGuard::acquire(&fixture.0).unwrap();
+    let mut writer = FileIndexWriter::open(&mut guard).unwrap();
+    let record = |path: &str| IndexedFile {
+        relative_path: PathId::from_user_path(path),
+        size_bytes: 3,
+        modified_unix_seconds: 7,
+    };
+    let mut files = vec![
+        record("!first"),
+        record("a/b.txt"),
+        record("a/b/c.txt"),
+        record("a/b/c0"),
+        record("a/b/c00"),
+        record("a/b/\u{6587}"),
+        record("a/b0/other"),
+        record("a0"),
+    ];
+    for i in 0..32_768 {
+        files.push(record(&format!("a/aa/{i:05}")));
+        files.push(record(&format!("a/b/c/deeper/{i:05}")));
+    }
+    writer.replace_all(files);
+    writer.save().unwrap();
+    let mut index = fixture.open();
+    assert_eq!(
+        index.direct_children("a/b", 4).unwrap(),
+        [
+            record("a/b/c.txt"),
+            record("a/b/c0"),
+            record("a/b/c00"),
+            record("a/b/\u{6587}"),
+        ]
+    );
+    assert!(index.decoded_blocks < 24, "{}", index.decoded_blocks);
+    let before = index.decoded_blocks;
+    assert_eq!(
+        index.direct_children("", 2).unwrap(),
+        [record("!first"), record("a0")]
+    );
+    assert!(index.decoded_blocks - before < 16);
+    assert_eq!(index.loaded_pages, 0);
+    assert!(index.direct_children("a/b/c", 0).unwrap().is_empty());
+    assert!(index.direct_children("a/b/c/deep", 0).unwrap().is_empty());
+    assert_eq!(
+        index.direct_children("a/b", 3).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn direct_children_apply_the_committed_journal_before_counting_the_limit() {
+    let fixture = TestFile::create("children-overlay", 1100);
+    let root = fixture.0.parent().unwrap();
+    let mut old = fixture.open();
+    let mut guard = IndexWriterGuard::acquire(&fixture.0).unwrap();
+    std::fs::create_dir_all(root.join("000000/nested")).unwrap();
+    let added = ["000000/!new", "000000/zlast", "000000/nested/file", "root"];
+    for path in added {
+        std::fs::write(root.join(path), "added").unwrap();
+    }
+    std::fs::write(root.join(file_name(512)), "update").unwrap();
+    let mut paths = added.map(String::from).to_vec();
+    paths.extend([file_name(0), file_name(511), file_name(512)]);
+    guard.refresh_paths(&paths, &[]).unwrap();
+    let mut index = fixture.open();
+    assert!(index.journal.totals().is_some());
+    let full = FileIndexStore::open(&fixture.0).unwrap();
+    for (directory, count) in [
+        ("", 1),
+        ("000000", 1000),
+        ("000000/nested", 1),
+        ("000001", 100),
+    ] {
+        let expected: Vec<_> = full
+            .iter_files()
+            .filter(|file| {
+                let path = file.relative_path.as_normalized();
+                path.rsplit_once('/').map_or("", |(parent, _)| parent) == directory
+            })
+            .cloned()
+            .collect();
+        assert_eq!(expected.len(), count);
+        assert_eq!(index.direct_children(directory, count).unwrap(), expected);
+        assert_eq!(
+            index
+                .direct_children(directory, count - 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    assert!(old.direct_children("", 0).unwrap().is_empty());
+    assert_eq!(
+        old.direct_children("000000", 1000).unwrap()[0].size_bytes,
+        1
+    );
+}
+
+#[test]
+fn direct_children_allow_empty_bases_and_journal_only_directories() {
+    let fixture = TestFile::create("children-empty", 0);
+    let root = fixture.0.parent().unwrap();
+    assert!(fixture.open().direct_children("", 0).unwrap().is_empty());
+    let mut guard = IndexWriterGuard::acquire(&fixture.0).unwrap();
+    std::fs::create_dir(root.join("dir")).unwrap();
+    std::fs::write(root.join("dir/file"), "abc").unwrap();
+    guard.refresh_paths(&["dir/file".into()], &[]).unwrap();
+    let mut index = fixture.open();
+    assert!(index.direct_children("", 0).unwrap().is_empty());
+    assert_eq!(index.direct_children("dir", 1).unwrap()[0].size_bytes, 3);
+    assert_eq!(
+        index.direct_children("dir", 0).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    std::fs::remove_file(root.join("dir/file")).unwrap();
+    guard.refresh_paths(&["dir/file".into()], &[]).unwrap();
+    assert!(fixture.open().direct_children("dir", 0).unwrap().is_empty());
+}
+
+#[test]
+fn direct_children_stop_at_the_limit_and_bound_wide_directory_reads() {
+    let fixture = TestFile::create("children-wide", 0);
+    let mut guard = IndexWriterGuard::acquire(&fixture.0).unwrap();
+    let mut writer = FileIndexWriter::open(&mut guard).unwrap();
+    writer.replace_all(
+        (0..257 * BLOCK_ROWS)
+            .map(|n| IndexedFile {
+                relative_path: PathId::from_user_path(&format!("{n:06}")),
+                size_bytes: 0,
+                modified_unix_seconds: 0,
+            })
+            .collect(),
+    );
+    writer.save().unwrap();
+    let mut index = fixture.open();
+    index.blocks[1].checksum ^= 1;
+    assert_eq!(
+        index
+            .direct_children("", BLOCK_ROWS - 1)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(index.decoded_blocks, 1);
+    assert_eq!(
+        index.direct_children("", BLOCK_ROWS).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    index.blocks[1].checksum ^= 1;
+    let before = index.decoded_blocks;
+    assert_eq!(
+        index.direct_children("", usize::MAX).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(index.decoded_blocks - before, 256);
 }

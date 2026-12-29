@@ -16,6 +16,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 
+#[cfg(windows)]
+#[path = "native_watch_tests/usn.rs"]
+mod usn;
+
 const WAIT: Duration = Duration::from_secs(8);
 const POLL: Duration = Duration::from_millis(20);
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -235,6 +239,14 @@ struct WatchStatus {
     active: bool,
     ready: bool,
     full_scans: u64,
+    #[cfg(windows)]
+    usn_replays: u64,
+    #[cfg(windows)]
+    usn_startup_us: u64,
+    #[cfg(windows)]
+    usn_checkpoint: bool,
+    #[cfg(windows)]
+    usn_fallback: Option<String>,
     batches: u64,
     changed_paths: u64,
     errors: u64,
@@ -309,7 +321,7 @@ impl Fixture {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
-    async fn start(&self) -> WatchStatus {
+    fn launch(&self) {
         let stderr = self.path.join("start.stderr");
         let start = self
             .command("start")
@@ -320,14 +332,28 @@ impl Fixture {
             .status()
             .unwrap();
         assert!(start.success(), "{}", fs::read_to_string(stderr).unwrap());
+    }
+
+    async fn start(&self) -> WatchStatus {
+        self.launch();
         let service = self.status();
         assert_eq!(service["status"], "running", "{service}");
         assert_eq!(service["endpoint"], self.endpoint, "{service}");
         assert_eq!(service["watch"], true, "{service}");
-        let deadline = Instant::now() + WAIT;
+        self.wait_for_ready(WAIT).await
+    }
+
+    async fn wait_for_ready(&self, wait: Duration) -> WatchStatus {
+        let deadline = Instant::now() + wait;
         loop {
             let status = self.watch_status().await;
             if status.ready {
+                #[cfg(windows)]
+                assert!(
+                    status.full_scans > 0 || status.usn_replays > 0,
+                    "{status:?}"
+                );
+                #[cfg(not(windows))]
                 assert!(status.full_scans > 0, "{status:?}");
                 return status;
             }
@@ -357,6 +383,8 @@ impl Fixture {
 
     async fn watch_status(&self) -> WatchStatus {
         let result = self.rpc("watch_status", json!({})).await;
+        #[cfg(windows)]
+        assert!(result.get("usn_fallback").is_some(), "missing usn_fallback");
         let status: WatchStatus = serde_json::from_value(result).unwrap();
         assert!(status.active, "{status:?}");
         assert_eq!(status.errors, 0, "{status:?}");

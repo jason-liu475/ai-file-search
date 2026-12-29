@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use ai_file_search_indexer::{
     BinaryIndex, FileIndexStore, FileIndexWriter, IndexWriterGuard, MemoryIndexStore,
-    RefreshSummary, ScanOptions,
+    RefreshSummary, ScanOptions, Scanner,
 };
 use ai_file_search_protocol::{Request, Response};
 use serde_json::json;
@@ -16,7 +16,7 @@ use tokio::time::{Instant, sleep_until};
 use super::watch::{Batch, Outcome, Subscription, Watch};
 use super::{
     HandlerOutcome, ScanMethod, ServiceState, dispatch, identity_matches, publish_comparison,
-    scan_and_compare, scan_index, scheduler::Scheduler, search, service_identity,
+    scan_and_compare, scheduler::Scheduler, search, service_identity,
 };
 
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
@@ -34,6 +34,15 @@ impl AutoScope {
         &self,
         guard: &mut IndexWriterGuard,
         artifacts: &[PathBuf],
+    ) -> Result<(usize, RefreshSummary), String> {
+        self.refresh_tracking(guard, artifacts, |_| {})
+    }
+
+    pub(super) fn refresh_tracking(
+        &self,
+        guard: &mut IndexWriterGuard,
+        artifacts: &[PathBuf],
+        directory: impl FnMut(&Path),
     ) -> Result<(usize, RefreshSummary), String> {
         let index = guard.index_path().to_owned();
         let mut store = FileIndexWriter::open(guard).map_err(|_| "index open failed")?;
@@ -53,7 +62,9 @@ impl AutoScope {
             &serde_json::Value::Null,
             None,
             artifacts,
-            scan_index,
+            |options, root, index, runtime| {
+                Scanner::new(options).scan_with_directories(root, index, runtime, directory)
+            },
         )
         .map_err(|_| "scan failed")?;
         publish_comparison(&mut store, comparison, true, FileIndexWriter::save)
@@ -91,7 +102,7 @@ impl Worker {
         match job {
             Job::Watch(batch) => {
                 Completion::Watch(self.subscription.as_mut().expect("registered watch").run(
-                    batch,
+                    &batch,
                     self.scope.as_ref().expect("watch scope"),
                     &mut self.guard,
                     &self.artifacts,

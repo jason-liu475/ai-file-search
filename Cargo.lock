@@ -22,6 +22,7 @@ dependencies = [
  "ai-file-search-indexer",
  "ai-file-search-platform",
  "ai-file-search-protocol",
+ "crc32fast",
  "notify",
  "rustix",
  "same-file",

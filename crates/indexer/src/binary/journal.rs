@@ -79,7 +79,7 @@ pub(super) fn initialize(output: &mut (impl Write + Seek)) -> io::Result<()> {
 #[derive(Default)]
 pub(super) struct Journal {
     commit: Commit,
-    changes: BTreeMap<String, Option<IndexedFile>>,
+    pub(super) changes: BTreeMap<String, Option<IndexedFile>>,
     entries: usize,
 }
 
@@ -192,6 +192,38 @@ impl Journal {
 }
 
 impl BinaryIndex {
+    /// Opaque binding for a filesystem checkpoint. The caller also checks
+    /// file identity: a replacement base must not inherit the old cursor.
+    #[must_use]
+    pub fn snapshot_stamp(&self) -> [u64; 3] {
+        let commit = self.journal.commit;
+        [
+            u64::from(self.directory_crc) << 32 | u64::from(commit.crc),
+            commit.generation,
+            commit.bytes as u64,
+        ]
+    }
+
+    /// Accept later appends only if the entire old committed prefix is intact.
+    /// A torn slot selecting an earlier commit must force reconciliation.
+    ///
+    /// # Errors
+    /// Returns an error if the committed prefix cannot be read.
+    pub fn contains_snapshot(&mut self, stamp: [u64; 3]) -> io::Result<bool> {
+        let current = self.snapshot_stamp();
+        if stamp == current {
+            return Ok(true);
+        }
+        if current[0] >> 32 != stamp[0] >> 32 || current[1] <= stamp[1] || current[2] <= stamp[2] {
+            return Ok(false);
+        }
+        let mut prefix = vec![0; usize::try_from(stamp[2]).map_err(|_| invalid())?];
+        self.file
+            .seek(SeekFrom::Start(self.journal.commit.base_end))?;
+        self.file.read_exact(&mut prefix)?;
+        Ok(u64::from(crc32fast::hash(&prefix)) == stamp[0] & u64::from(u32::MAX))
+    }
+
     // The first record of each independently decodable block is a fence key.
     // Reuse the decoded block for nearby changes within one sorted batch.
     fn locate(&mut self, path: &str, cache: &mut Lookup) -> io::Result<Option<IndexedFile>> {

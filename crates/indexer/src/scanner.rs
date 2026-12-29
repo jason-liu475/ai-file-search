@@ -56,7 +56,8 @@ impl Scanner {
     /// Returns an error when the root directory cannot be read or when a
     /// directory entry cannot be inspected.
     pub fn scan(&self, root: &Path) -> io::Result<Vec<IndexedFile>> {
-        self.scan_with_artifacts(root, None)
+        validate_root(root)?;
+        self.scan_with_artifacts(root, None, |_| {})
     }
 
     /// Scans while excluding this index, its lock and its publication namespace.
@@ -81,11 +82,28 @@ impl Scanner {
         index_path: &Path,
         runtime_artifacts: &[PathBuf],
     ) -> io::Result<Vec<IndexedFile>> {
+        self.scan_with_directories(root, index_path, runtime_artifacts, |_| {})
+    }
+
+    /// Scans with the same exclusions as [`Self::scan_for_index_with_artifacts`].
+    /// Calls `directory` once with each absolute directory path, including the
+    /// root, immediately before reading its entries in the same traversal.
+    ///
+    /// # Errors
+    /// Returns an error for inaccessible roots/entries or invalid file identities.
+    pub fn scan_with_directories(
+        &self,
+        root: &Path,
+        index_path: &Path,
+        runtime_artifacts: &[PathBuf],
+        directory: impl FnMut(&Path),
+    ) -> io::Result<Vec<IndexedFile>> {
+        validate_root(root)?;
         let root = fs::canonicalize(root)?;
         let mut artifacts = IndexArtifacts::resolve(index_path, runtime_artifacts)?;
         // Full scans historically fall back to the adjacent lock spelling.
         let _ = artifacts.resolve_lock();
-        self.scan_with_artifacts(&root, Some(&artifacts))
+        self.scan_with_artifacts(&root, Some(&artifacts), directory)
     }
 
     /// Inspects 1..=1024 normalized, root-relative file paths without walking the tree.
@@ -120,12 +138,7 @@ impl Scanner {
             unique.insert(path.as_str());
         }
 
-        if !non_link_metadata(root)?.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                "invalid scan root",
-            ));
-        }
+        validate_root(root)?;
         let root = fs::canonicalize(root)?;
         let mut artifacts = IndexArtifacts::resolve(index_path, runtime_artifacts)?;
         artifacts.resolve_lock()?;
@@ -186,9 +199,10 @@ impl Scanner {
         &self,
         root: &Path,
         artifacts: Option<&IndexArtifacts>,
+        mut on_directory: impl FnMut(&Path),
     ) -> io::Result<Vec<IndexedFile>> {
         let mut files = Vec::new();
-        self.scan_directory(root, root, artifacts, &mut files)?;
+        self.scan_directory(root, root, artifacts, &mut files, &mut on_directory)?;
 
         files.sort_by(|left, right| {
             left.relative_path
@@ -205,19 +219,27 @@ impl Scanner {
         directory: &Path,
         artifacts: Option<&IndexArtifacts>,
         files: &mut Vec<IndexedFile>,
+        on_directory: &mut impl FnMut(&Path),
     ) -> io::Result<()> {
         // Most directories have no index or runtime artifacts. Check their
         // parents once per directory instead of for every regular file.
         let local = artifacts.filter(|artifacts| artifacts.has_parent(directory));
+        on_directory(directory);
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let path = entry.path();
             let file_type = entry.file_type()?;
 
             if file_type.is_dir() {
-                if !self.options.excludes(&path) {
-                    self.scan_directory(root, &path, artifacts, files)?;
+                if self.options.excludes(&path) {
+                    continue;
                 }
+                // Windows directory reparse points need not be symbolic links.
+                #[cfg(windows)]
+                if is_link(&entry.metadata()?) {
+                    continue;
+                }
+                self.scan_directory(root, &path, artifacts, files, on_directory)?;
             } else if file_type.is_file() {
                 if local.is_some_and(|artifacts| artifacts.excludes(&path)) {
                     continue;
@@ -234,6 +256,16 @@ impl Scanner {
 
         Ok(())
     }
+}
+
+fn validate_root(root: &Path) -> io::Result<()> {
+    if !non_link_metadata(root)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "invalid scan root",
+        ));
+    }
+    Ok(())
 }
 
 fn valid_component(name: &str) -> bool {
@@ -303,6 +335,15 @@ fn inspect_component(path: &Path) -> io::Result<fs::Metadata> {
     Ok(metadata)
 }
 
+/// The Windows USN checkpoint is adjacent to the index, preserving its extension.
+#[cfg(windows)]
+#[must_use]
+pub fn usn_checkpoint_path(index: &Path) -> PathBuf {
+    let mut path = index.as_os_str().to_os_string();
+    path.push(".aifs-usn");
+    PathBuf::from(path)
+}
+
 /// Resolved index and runtime artifact names shared by scanners and native listeners.
 pub struct IndexArtifacts {
     index: PathBuf,
@@ -319,8 +360,10 @@ impl IndexArtifacts {
         let index = resolve_index_path(index_path, false)?;
         let runtime_artifacts = runtime_artifacts
             .iter()
-            .map(|path| resolve_index_path(path, false))
-            .collect::<io::Result<BTreeSet<_>>>()?;
+            .map(|path| resolve_index_path(path, false));
+        #[cfg(windows)]
+        let runtime_artifacts = runtime_artifacts.chain([Ok(usn_checkpoint_path(&index))]);
+        let runtime_artifacts = runtime_artifacts.collect::<io::Result<BTreeSet<_>>>()?;
         let runtime_publications = runtime_artifacts
             .iter()
             .map(|artifact| (artifact.clone(), publication_prefix(artifact)))

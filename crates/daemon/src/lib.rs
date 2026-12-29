@@ -605,6 +605,12 @@ async fn wait_for_started_service(
         Duration::from_secs(2)
     };
     let deadline = Instant::now() + startup_timeout;
+    // A journal replay can complete long before the old 50 ms first retry.
+    let mut retry_ms = if cfg!(windows) && refresh.watch {
+        4_u64
+    } else {
+        50
+    };
     while Instant::now() < deadline {
         match child.try_wait() {
             Ok(None) => {}
@@ -656,7 +662,9 @@ async fn wait_for_started_service(
                 stderr: String::new(),
             };
         }
-        tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(50))).await;
+        tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(retry_ms)))
+            .await;
+        retry_ms = (retry_ms * 2).min(50);
     }
 
     reap_service_child(child);

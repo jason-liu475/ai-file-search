@@ -1,6 +1,8 @@
 //! Audited native operations that cannot live in the unsafe-free application crates.
 
 #[cfg(windows)]
+pub mod usn;
+#[cfg(windows)]
 mod watch;
 #[cfg(windows)]
 mod windows;

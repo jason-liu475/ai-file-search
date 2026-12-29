@@ -1,5 +1,6 @@
 //! Binary v2: signature, fixed-size filters, variable record blocks, directory,
 //! then a fixed footer. All fixed-width integers are little endian.
+mod children;
 mod filter;
 mod journal;
 #[cfg(test)]
@@ -238,6 +239,7 @@ impl Block {
 /// search fetches filter pages and matching blocks on demand.
 pub struct BinaryIndex {
     file: File,
+    directory_crc: u32,
     base: u64,
     journal: journal::Journal,
     blocks: Vec<Block>,
@@ -331,6 +333,7 @@ impl BinaryIndex {
         }
         Ok(Self {
             file,
+            directory_crc: checksum,
             base,
             journal,
             blocks,

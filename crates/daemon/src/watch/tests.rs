@@ -4,6 +4,8 @@ use tokio::time::{advance, timeout};
 fn inbox() -> Arc<Inbox> {
     let root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
     Arc::new(Inbox {
+        #[cfg(windows)]
+        usn: Mutex::default(),
         artifacts: IndexArtifacts::resolve(&root.join("event-test.aifs"), &[]).unwrap(),
         root,
         policy: ScanOptions::default().exclude_name("private"),

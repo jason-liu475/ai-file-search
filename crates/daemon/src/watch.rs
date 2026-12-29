@@ -16,6 +16,8 @@ use super::managed::AutoScope;
 
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
+mod usn;
 
 #[cfg(target_os = "linux")]
 #[path = "watch/linux.rs"]
@@ -69,6 +71,8 @@ impl Pending {
 }
 
 struct Inbox {
+    #[cfg(windows)]
+    usn: Mutex<usn::Report>,
     root: PathBuf,
     policy: ScanOptions,
     artifacts: IndexArtifacts,
@@ -190,6 +194,10 @@ pub(super) struct Outcome {
 // Only the blocking worker opens, replaces and closes native registrations
 // during recovery. IPC can continue while Linux walks a large directory tree.
 pub(super) struct Subscription {
+    #[cfg(windows)]
+    startup: bool,
+    #[cfg(windows)]
+    next_usn_check: Instant,
     inbox: Arc<Inbox>,
     listener: Option<Registration>,
 }
@@ -220,7 +228,7 @@ impl Registration {
 impl Subscription {
     pub fn run(
         &mut self,
-        batch: Batch,
+        batch: &Batch,
         scope: &AutoScope,
         guard: &mut IndexWriterGuard,
         artifacts: &[PathBuf],
@@ -231,6 +239,19 @@ impl Subscription {
                 .as_ref()
                 .is_some_and(|r| r.current(&scope.root))
         {
+            #[cfg(windows)]
+            if Instant::now() >= self.next_usn_check {
+                self.next_usn_check = Instant::now() + Duration::from_mins(1);
+                if usn::rotation_due(&self.inbox) {
+                    return Some(usn::run(
+                        scope,
+                        guard,
+                        artifacts,
+                        &self.inbox,
+                        usn::Mode::Rotate,
+                    ));
+                }
+            }
             return None;
         }
         if matches!(batch, Batch::Reattach | Batch::CheckRoot) {
@@ -245,7 +266,7 @@ impl Subscription {
             });
         }
         if let Batch::Paths(paths) = batch {
-            match guard.refresh_paths(&paths, artifacts) {
+            match guard.refresh_paths(paths, artifacts) {
                 Ok(summary) => {
                     return Some(Outcome {
                         full: false,
@@ -269,6 +290,16 @@ impl Subscription {
                 }
             }
         }
+        #[cfg(windows)]
+        {
+            let mode = if std::mem::take(&mut self.startup) && matches!(batch, Batch::Full) {
+                usn::Mode::Startup
+            } else {
+                usn::Mode::Full
+            };
+            Some(usn::run(scope, guard, artifacts, &self.inbox, mode))
+        }
+        #[cfg(not(windows))]
         Some(Outcome {
             full: true,
             attached: true,
@@ -298,6 +329,8 @@ impl Watch {
         artifacts: &[PathBuf],
     ) -> io::Result<(Self, Subscription)> {
         let inbox = Arc::new(Inbox {
+            #[cfg(windows)]
+            usn: Mutex::default(),
             root: scope.root.clone(),
             policy: scope.policy.clone(),
             artifacts: IndexArtifacts::resolve(index, artifacts)?,
@@ -312,6 +345,10 @@ impl Watch {
         Ok((
             Self::new(Arc::clone(&inbox)),
             Subscription {
+                #[cfg(windows)]
+                startup: true,
+                #[cfg(windows)]
+                next_usn_check: Instant::now() + Duration::from_mins(1),
                 inbox,
                 listener: Some(listener),
             },
@@ -393,11 +430,25 @@ impl Watch {
     pub fn status(&self) -> Value {
         let pending = self.inbox.pending.lock().expect("watch mailbox");
         let active = self.attached && !pending.rearm;
-        json!({
+        let status = json!({
             "enabled": true, "backend": native::NAME, "active": active,
             "ready": self.ready && active, "errors":self.errors, "last_error":self.last_error,
             "full_scans":self.full_scans, "batches":self.batches, "changed_paths":self.changed_paths,
             "pending_paths": pending.paths.len(), "rescan_pending": pending.full,
-        })
+        });
+        #[cfg(windows)]
+        let status = {
+            let mut status = status;
+            let usn = self.inbox.usn.lock().expect("USN progress");
+            status["usn_replays"] = json!(usn.replays);
+            status["usn_checkpoint"] = json!(usn.checkpoint);
+            status["usn_fallback"] = json!(usn.fallback);
+            status["usn_redacted"] = json!(usn.redacted);
+            status["usn_paths"] = json!(usn.inspected);
+            status["usn_rotations"] = json!(usn.rotations);
+            status["usn_startup_us"] = json!(usn.startup_us);
+            status
+        };
+        status
     }
 }

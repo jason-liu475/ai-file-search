@@ -1,6 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use ai_file_search_indexer::{
@@ -9,9 +10,13 @@ use ai_file_search_indexer::{
 };
 use ai_file_search_protocol::{Request, Response};
 use serde_json::json;
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
-use super::{publish_comparison, scan_and_compare, scan_index, scheduler::Scheduler, search};
+use super::{
+    HandlerOutcome, ScanMethod, ServiceState, dispatch, identity_matches, publish_comparison,
+    scan_and_compare, scan_index, scheduler::Scheduler, search, service_identity,
+};
 
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 const PREFIX_RECORDS: usize = 1024;
@@ -55,42 +60,185 @@ impl AutoScope {
     }
 }
 
+struct Worker {
+    guard: IndexWriterGuard,
+    artifacts: Vec<PathBuf>,
+    scope: Option<AutoScope>,
+    #[cfg(test)]
+    before_job: Option<Box<dyn FnOnce() + Send>>,
+}
+
+enum Job {
+    Manual(ScanMethod, Request),
+    Automatic,
+}
+
+enum Completion {
+    Manual(ScanMethod, Response),
+    Automatic(Result<(usize, RefreshSummary), String>),
+}
+
+impl Worker {
+    fn run(&mut self, job: Job) -> Completion {
+        #[cfg(test)]
+        if let Some(hook) = self.before_job.take() {
+            hook();
+        }
+        match job {
+            Job::Manual(method, request) => {
+                let path = self.guard.index_path().to_owned();
+                let response = method.run(&path, &request, Some(&mut self.guard), &self.artifacts);
+                Completion::Manual(method, response)
+            }
+            Job::Automatic => {
+                let scope = self
+                    .scope
+                    .as_ref()
+                    .expect("enabled timer has validated scope");
+                Completion::Automatic(scope.refresh(&mut self.guard, &self.artifacts))
+            }
+        }
+    }
+}
+
 pub(super) struct ManagedSession {
     pub scheduler: Scheduler,
     pub cache: QueryCache,
-    scope: Option<AutoScope>,
+    worker: Arc<Mutex<Option<Worker>>>,
+    running: JoinSet<Option<Completion>>,
 }
 
 impl ManagedSession {
-    pub fn new(seconds: Option<u64>, scope: Option<AutoScope>) -> Self {
+    pub fn new(
+        guard: IndexWriterGuard,
+        artifacts: Vec<PathBuf>,
+        seconds: Option<u64>,
+        scope: Option<AutoScope>,
+    ) -> Self {
         debug_assert_eq!(seconds.is_some(), scope.is_some());
+        let worker = Worker {
+            guard,
+            artifacts,
+            scope,
+            #[cfg(test)]
+            before_job: None,
+        };
         Self {
             scheduler: Scheduler::new(seconds),
             cache: QueryCache::default(),
-            scope,
+            worker: Arc::new(Mutex::new(Some(worker))),
+            running: JoinSet::new(),
         }
     }
 
-    pub async fn next_connection<T>(
-        &mut self,
-        guard: &mut IndexWriterGuard,
-        artifacts: &[PathBuf],
-        connection: impl Future<Output = io::Result<T>>,
-    ) -> io::Result<T> {
-        // Preserve the pending pipe/accept future across timer and eviction wakes.
-        tokio::pin!(connection);
-        loop {
-            tokio::select! {
-                biased;
-                () = self.scheduler.wait_due() => {
-                    self.cache.clear();
-                    let scope = self.scope.as_ref().expect("enabled timer has validated scope");
-                    self.scheduler.record(scope.refresh(guard, artifacts));
+    #[cfg(test)]
+    pub fn before_next_job(&mut self, hook: impl FnOnce() + Send + 'static) {
+        self.worker.lock().unwrap().as_mut().unwrap().before_job = Some(Box::new(hook));
+    }
+
+    // None means that the original connection must wait for the scan result.
+    pub fn request(&mut self, identity: &ServiceState, request: Request) -> Option<HandlerOutcome> {
+        let response = match request.method.as_str() {
+            "ping" => Response::success(
+                request.id,
+                json!({"status":"ok","service":service_identity(identity)}),
+            ),
+            "shutdown"
+                if request
+                    .params
+                    .get("service")
+                    .is_some_and(|target| !identity_matches(target, identity)) =>
+            {
+                Response::error(request.id, "service identity mismatch")
+            }
+            method => {
+                let Some(scan) = ScanMethod::parse(method) else {
+                    return Some(dispatch(&identity.index_path, &request, Some(self)));
+                };
+                if self.running.is_empty() {
+                    self.start(Job::Manual(scan, request));
+                    return None;
                 }
-                () = self.cache.wait_expiry() => self.cache.clear(),
-                accepted = &mut connection => return accepted,
+                Response::error(request.id, "index scan busy")
+            }
+        };
+        Some(HandlerOutcome {
+            response,
+            shutdown_requested: false,
+        })
+    }
+
+    fn start(&mut self, job: Job) {
+        debug_assert!(self.running.is_empty());
+        let worker = Arc::clone(&self.worker);
+        self.running.spawn_blocking(move || {
+            let mut slot = worker.lock().expect("worker lock");
+            slot.as_mut().map(|worker| worker.run(job))
+        });
+    }
+
+    // Poll completion before deadlines and requests. An overdue timer stays
+    // pending during a scan, then either runs once or gets reset on success.
+    pub async fn background(&mut self) -> io::Result<Option<Response>> {
+        let idle = self.running.is_empty();
+        tokio::select! {
+            biased;
+            result = self.running.join_next(), if !idle => {
+                self.complete(result.expect("one active scan"))
+            }
+            () = self.scheduler.wait_due(), if idle => {
+                self.start(Job::Automatic);
+                Ok(None)
+            }
+            () = self.cache.wait_expiry() => {
+                self.cache.clear();
+                Ok(None)
             }
         }
+    }
+
+    pub async fn drain(&mut self) -> io::Result<Option<Response>> {
+        match self.running.join_next().await {
+            Some(result) => self.complete(result),
+            None => Ok(None),
+        }
+    }
+
+    fn complete(
+        &mut self,
+        result: Result<Option<Completion>, tokio::task::JoinError>,
+    ) -> io::Result<Option<Response>> {
+        match result?.expect("worker retained until session drop") {
+            Completion::Manual(method, response) => {
+                // Keep warm reads during the scan, but invalidate before replying
+                // even on a failed final sync or an unchanged file stamp.
+                if method != ScanMethod::Status {
+                    self.cache.clear();
+                }
+                // Partial updates must never postpone the next full reconciliation.
+                if method == ScanMethod::Refresh && response.error.is_none() {
+                    self.scheduler.manual_success();
+                }
+                Ok(Some(response))
+            }
+            Completion::Automatic(result) => {
+                self.cache.clear();
+                self.scheduler.record(result);
+                Ok(None)
+            }
+        }
+    }
+}
+
+impl Drop for ManagedSession {
+    fn drop(&mut self) {
+        // Normal shutdown drains asynchronously. If the server future itself
+        // is cancelled, abort a queued job or wait for its writer to finish.
+        self.running.abort_all();
+        self.worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 }
 
@@ -346,14 +494,14 @@ impl QueryCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dispatch;
+    use crate::managed_lifecycle_tests::test_identity;
     use std::future::ready;
     use tokio::time::advance;
 
     struct Fixture(PathBuf);
 
     impl Fixture {
-        fn setup(name: &str) -> (Self, IndexWriterGuard, ManagedSession) {
+        fn setup(name: &str) -> (Self, PathBuf, ManagedSession) {
             let base =
                 std::env::temp_dir().join(format!("aifs-managed-{name}-{}", std::process::id()));
             fs::create_dir(&base).unwrap();
@@ -367,8 +515,10 @@ mod tests {
             writer.set_root_path(&root);
             writer.set_scan_policy(policy.clone());
             writer.save().unwrap();
-            let session = ManagedSession::new(Some(30), Some(AutoScope { root, policy }));
-            (fixture, guard, session)
+            let path = guard.index_path().to_owned();
+            let session =
+                ManagedSession::new(guard, vec![], Some(30), Some(AutoScope { root, policy }));
+            (fixture, path, session)
         }
     }
 
@@ -378,35 +528,42 @@ mod tests {
         }
     }
 
-    fn rpc(state: &mut ManagedSession, guard: &mut IndexWriterGuard, method: &str) -> Response {
+    async fn rpc(state: &mut ManagedSession, path: &Path, method: &str) -> Response {
         let request = Request {
             id: 1,
             method: method.into(),
             params: json!({"query":"", "limit":1}),
         };
-        let index = guard.index_path().to_owned();
-        dispatch(&index, &request, Some(guard), &[], Some(state)).response
+        match state.request(&test_identity(path), request) {
+            Some(outcome) => outcome.response,
+            None => state.drain().await.unwrap().expect("manual response"),
+        }
     }
 
-    async fn tick(state: &mut ManagedSession, guard: &mut IndexWriterGuard, seconds: u64) {
+    async fn tick(state: &mut ManagedSession, seconds: u64) {
         advance(Duration::from_secs(seconds)).await;
-        state
-            .next_connection(guard, &[], ready(Ok(())))
-            .await
-            .unwrap();
+        loop {
+            tokio::select! {
+                biased;
+                result = state.background() => assert!(result.unwrap().is_none()),
+                () = ready(()) => break,
+            }
+        }
+        assert!(state.drain().await.unwrap().is_none());
     }
 
     #[tokio::test(start_paused = true)]
     async fn binary_automatic_refresh_invalidates_warm_pages_and_preserves_format() {
-        let (fixture, mut guard, mut state) = Fixture::setup("binary");
+        let (fixture, index, mut state) = Fixture::setup("binary");
         let root = fixture.0.join("root");
         {
-            let mut writer = FileIndexWriter::open(&mut guard).unwrap();
+            let mut slot = state.worker.lock().unwrap();
+            let mut writer = FileIndexWriter::open(&mut slot.as_mut().unwrap().guard).unwrap();
             writer.use_binary_format();
             writer.save().unwrap();
         }
         assert_eq!(
-            rpc(&mut state, &mut guard, "stats").result.unwrap()["files"],
+            rpc(&mut state, &index, "stats").await.result.unwrap()["files"],
             0
         );
         assert!(matches!(
@@ -416,30 +573,30 @@ mod tests {
         fs::create_dir(root.join("private")).unwrap();
         fs::write(root.join("private/hidden"), "hidden").unwrap();
         fs::write(root.join("visible"), "ok").unwrap();
-        tick(&mut state, &mut guard, 30).await;
+        tick(&mut state, 30).await;
         assert_eq!(state.scheduler.status()["outcome"], "updated");
-        assert!(BinaryIndex::open(guard.index_path()).unwrap().is_some());
+        assert!(BinaryIndex::open(&index).unwrap().is_some());
         assert_eq!(
-            rpc(&mut state, &mut guard, "stats").result.unwrap(),
+            rpc(&mut state, &index, "stats").await.result.unwrap(),
             json!({"files":1,"total_bytes":2})
         );
-        let response = rpc(&mut state, &mut guard, "search").result.unwrap();
+        let response = rpc(&mut state, &index, "search").await.result.unwrap();
         assert_eq!(response["files"][0]["path"], "visible");
         fs::remove_file(root.join("visible")).unwrap();
-        assert!(rpc(&mut state, &mut guard, "refresh").error.is_none());
+        assert!(rpc(&mut state, &index, "refresh").await.error.is_none());
         assert_eq!(
-            rpc(&mut state, &mut guard, "stats").result.unwrap()["files"],
+            rpc(&mut state, &index, "stats").await.result.unwrap()["files"],
             0
         );
-        assert!(BinaryIndex::open(guard.index_path()).unwrap().is_some());
-        tick(&mut state, &mut guard, 16).await;
+        assert!(BinaryIndex::open(&index).unwrap().is_some());
+        tick(&mut state, 16).await;
         assert!(state.cache.0.is_none());
     }
 
     #[tokio::test(start_paused = true)]
     async fn window_filter_preserves_unicode_lowercasing_short_and_tail_matches() {
-        let (_fixture, guard, _state) = Fixture::setup("windows");
-        let path = guard.index_path();
+        let (_fixture, index, _state) = Fixture::setup("windows");
+        let path = index.as_path();
         fs::write(path, "aifs-index-v1\n1\t1\tfolder/ALPHA\n2\t1\tzzz/\u{130}TEM-\u{6587}\u{4ef6}-\u{39f}\u{3a3}\n").unwrap();
         let store = FileIndexStore::open(path).unwrap();
         let windows = NameWindows::build(&store);
@@ -462,8 +619,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn oversize_snapshot_only_answers_proven_prefix_hits_and_global_totals() {
-        let (_fixture, guard, mut state) = Fixture::setup("prefix");
-        let path = guard.index_path();
+        let (_fixture, index, mut state) = Fixture::setup("prefix");
+        let path = index.as_path();
         let mut index = String::from("aifs-index-v1\n");
         for i in 0..1024 {
             use std::fmt::Write;
@@ -505,22 +662,19 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn warm_reads_reuse_totals_then_evict_without_an_incoming_request() {
-        let (_fixture, mut guard, mut state) = Fixture::setup("expiry");
+        let (_fixture, index, mut state) = Fixture::setup("expiry");
         assert_eq!(
-            rpc(&mut state, &mut guard, "stats").result.unwrap()["files"],
+            rpc(&mut state, &index, "stats").await.result.unwrap()["files"],
             0
         );
         advance(Duration::from_secs(12)).await;
-        assert!(rpc(&mut state, &mut guard, "search").error.is_none());
+        assert!(rpc(&mut state, &index, "search").await.error.is_none());
         assert!(state.cache.0.is_some());
-        tick(&mut state, &mut guard, 4).await;
+        tick(&mut state, 4).await;
         assert!(state.cache.0.is_some());
-        state
-            .next_connection(&mut guard, &[], async {
-                tokio::time::sleep(Duration::from_secs(12)).await;
-                Ok(())
-            })
+        tokio::time::timeout(Duration::from_secs(12), state.background())
             .await
+            .expect("idle eviction")
             .unwrap();
         assert!(state.cache.0.is_none());
         assert_eq!(state.scheduler.status()["outcome"], "never");
@@ -528,7 +682,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn due_refresh_precedes_ready_read_and_retains_last_success_after_failure() {
-        let (fixture, mut guard, mut state) = Fixture::setup("recovery");
+        let (fixture, index, mut state) = Fixture::setup("recovery");
         let root = fixture.0.join("root");
         let hidden = fixture.0.join("moved");
         fs::create_dir(root.join("private")).unwrap();
@@ -537,63 +691,74 @@ mod tests {
         fs::write(root.join("second"), "b").unwrap();
         let runtime = root.join("state");
         fs::write(&runtime, "managed").unwrap();
-        assert!(rpc(&mut state, &mut guard, "stats").error.is_none());
-        advance(Duration::from_secs(30)).await;
+        assert!(rpc(&mut state, &index, "stats").await.error.is_none());
         state
-            .next_connection(&mut guard, std::slice::from_ref(&runtime), ready(Ok(())))
-            .await
-            .unwrap();
+            .worker
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .artifacts
+            .push(runtime.clone());
+        tick(&mut state, 30).await;
         assert!(state.cache.0.is_none());
         assert_eq!(state.scheduler.status()["summary"]["added"], 2);
         let success = state.scheduler.status()["last_success_unix_seconds"].clone();
         fs::remove_file(runtime).unwrap();
-        let bytes = fs::read(guard.index_path()).unwrap();
+        let bytes = fs::read(&index).unwrap();
         fs::rename(&root, &hidden).unwrap();
-        tick(&mut state, &mut guard, 30).await;
-        let failed = rpc(&mut state, &mut guard, "refresh_status")
+        tick(&mut state, 30).await;
+        let failed = rpc(&mut state, &index, "refresh_status")
+            .await
             .result
             .unwrap();
         assert_eq!(failed["outcome"], "failed");
         assert_eq!(failed["last_success_unix_seconds"], success);
         assert_eq!(failed["error"], "index root unavailable");
-        assert_eq!(fs::read(guard.index_path()).unwrap(), bytes);
+        assert_eq!(fs::read(&index).unwrap(), bytes);
         fs::rename(hidden, &root).unwrap();
         fs::write(root.join("first"), "larger").unwrap();
         fs::remove_file(root.join("second")).unwrap();
         fs::write(root.join("third"), "new").unwrap();
-        tick(&mut state, &mut guard, 29).await;
+        tick(&mut state, 29).await;
         assert_eq!(state.scheduler.status(), failed);
-        tick(&mut state, &mut guard, 1).await;
+        tick(&mut state, 1).await;
         assert_eq!(
             state.scheduler.status()["summary"],
             json!({"added":1,"removed":1,"updated":1,"unchanged":0,"scanned_files":2})
         );
-        let saved = fs::read(guard.index_path()).unwrap();
+        let saved = fs::read(&index).unwrap();
         // A distinguishable but equivalent v1 encoding proves an unchanged scan did not save.
         let mut alternate = saved;
         alternate.extend_from_slice(b"\n");
-        fs::write(guard.index_path(), &alternate).unwrap();
-        tick(&mut state, &mut guard, 30).await;
+        fs::write(&index, &alternate).unwrap();
+        tick(&mut state, 30).await;
         assert_eq!(state.scheduler.status()["outcome"], "unchanged");
-        assert_eq!(fs::read(guard.index_path()).unwrap(), alternate);
+        assert_eq!(fs::read(&index).unwrap(), alternate);
     }
 
     #[tokio::test(start_paused = true)]
     async fn only_successful_writes_reset_deadline_and_status_does_no_io() {
-        let (fixture, mut guard, mut state) = Fixture::setup("reset");
-        tick(&mut state, &mut guard, 29).await;
-        assert!(rpc(&mut state, &mut guard, "refresh").error.is_none());
-        tick(&mut state, &mut guard, 29).await;
-        assert!(rpc(&mut state, &mut guard, "index_status").error.is_none());
+        let (fixture, index, mut state) = Fixture::setup("reset");
+        tick(&mut state, 29).await;
+        assert!(rpc(&mut state, &index, "refresh").await.error.is_none());
+        tick(&mut state, 29).await;
+        assert!(
+            rpc(&mut state, &index, "index_status")
+                .await
+                .error
+                .is_none()
+        );
         assert_eq!(state.scheduler.status()["outcome"], "never");
         fs::remove_dir(fixture.0.join("root")).unwrap();
-        assert!(rpc(&mut state, &mut guard, "reindex").error.is_some());
-        tick(&mut state, &mut guard, 1).await;
+        assert!(rpc(&mut state, &index, "reindex").await.error.is_some());
+        tick(&mut state, 1).await;
         assert_eq!(state.scheduler.status()["outcome"], "failed");
-        fs::remove_file(guard.index_path()).unwrap();
-        fs::create_dir(guard.index_path()).unwrap();
+        fs::remove_file(&index).unwrap();
+        fs::create_dir(&index).unwrap();
         assert_eq!(
-            rpc(&mut state, &mut guard, "refresh_status")
+            rpc(&mut state, &index, "refresh_status")
+                .await
                 .result
                 .unwrap(),
             state.scheduler.status()
@@ -601,33 +766,79 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn incremental_publication_invalidates_warm_reads_without_deferring_full_scan() {
+        let (fixture, index, mut state) = Fixture::setup("incremental");
+        {
+            let mut slot = state.worker.lock().unwrap();
+            let mut writer = FileIndexWriter::open(&mut slot.as_mut().unwrap().guard).unwrap();
+            writer.use_binary_format();
+            writer.save().unwrap();
+        }
+        tick(&mut state, 29).await;
+        assert_eq!(
+            rpc(&mut state, &index, "stats").await.result.unwrap()["files"],
+            0
+        );
+        assert!(
+            rpc(&mut state, &index, "index_status")
+                .await
+                .error
+                .is_none()
+        );
+        assert!(state.cache.0.is_some());
+        fs::write(fixture.0.join("root/first"), "a").unwrap();
+        fs::write(fixture.0.join("root/second"), "b").unwrap();
+        let request = Request {
+            id: 3,
+            method: "refresh_paths".into(),
+            params: json!({"paths":["first"]}),
+        };
+        assert!(state.request(&test_identity(&index), request).is_none());
+        assert!(state.cache.0.is_some(), "scan start evicted warm snapshot");
+        let response = state.drain().await.unwrap().unwrap();
+        assert_eq!(response.result.unwrap()["added"], 1);
+        assert!(state.cache.0.is_none(), "write reply preceded eviction");
+        assert_eq!(
+            rpc(&mut state, &index, "stats").await.result.unwrap()["files"],
+            1
+        );
+        assert_eq!(state.scheduler.status()["outcome"], "never");
+        tick(&mut state, 1).await;
+        assert_eq!(state.scheduler.status()["summary"]["added"], 1);
+        assert!(state.cache.0.is_none());
+        assert_eq!(
+            rpc(&mut state, &index, "stats").await.result.unwrap()["files"],
+            2
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn changed_or_missing_scope_fails_closed_and_invalidates_stale_reads() {
-        let (fixture, mut guard, mut state) = Fixture::setup("scope");
+        let (fixture, index, mut state) = Fixture::setup("scope");
         let root = fs::canonicalize(fixture.0.join("root")).unwrap();
         let other = fs::canonicalize(&fixture.0).unwrap();
-        assert!(rpc(&mut state, &mut guard, "stats").error.is_none());
-        fs::write(
-            guard.index_path(),
-            b"aifs-index-v1\nmeta\tscan_policy\tbogus\n",
-        )
-        .unwrap();
-        assert!(rpc(&mut state, &mut guard, "search").error.is_some());
+        assert!(rpc(&mut state, &index, "stats").await.error.is_none());
+        fs::write(&index, b"aifs-index-v1\nmeta\tscan_policy\tbogus\n").unwrap();
+        assert!(rpc(&mut state, &index, "search").await.error.is_some());
         assert!(state.cache.0.is_none());
         for (path, policy) in [
             (&root, None),
             (&root, Some(ScanOptions::default())),
             (&other, Some(ScanOptions::default().exclude_name("private"))),
         ] {
-            let mut writer = FileIndexWriter::new(&mut guard);
-            writer.set_root_path(path);
-            if let Some(policy) = policy {
-                writer.set_scan_policy(policy);
+            {
+                let mut slot = state.worker.lock().unwrap();
+                let mut writer = FileIndexWriter::new(&mut slot.as_mut().unwrap().guard);
+                writer.set_root_path(path);
+                if let Some(policy) = policy {
+                    writer.set_scan_policy(policy);
+                }
+                writer.save().unwrap();
             }
-            writer.save().unwrap();
-            let before = fs::read(guard.index_path()).unwrap();
-            tick(&mut state, &mut guard, 30).await;
+            let before = fs::read(&index).unwrap();
+            tick(&mut state, 30).await;
             assert_eq!(state.scheduler.status()["outcome"], "failed");
-            assert_eq!(fs::read(guard.index_path()).unwrap(), before);
+            assert_eq!(fs::read(&index).unwrap(), before);
         }
     }
 }

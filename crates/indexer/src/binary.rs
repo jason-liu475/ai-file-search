@@ -1,6 +1,7 @@
 //! Binary v2: signature, fixed-size filters, variable record blocks, directory,
 //! then a fixed footer. All fixed-width integers are little endian.
 mod filter;
+mod journal;
 #[cfg(test)]
 mod tests;
 
@@ -13,6 +14,7 @@ use ai_file_search_core::PathId;
 use filter::{FILTER_BYTES, Filter, Probe};
 
 const MAGIC: &[u8; 16] = b"AIFSBIN2\xffPAGE02\n";
+pub(crate) const JOURNALED: &[u8; 16] = b"AIFSBIN2\xffPAGE03\n";
 const END: &[u8; 8] = b"AIFSEND2";
 const BLOCK_ROWS: usize = 512;
 const PAGE_BLOCKS: usize = 64;
@@ -33,13 +35,14 @@ fn invalid() -> io::Error {
 }
 
 pub(crate) fn detect(prefix: &[u8]) -> io::Result<bool> {
-    if prefix.starts_with(MAGIC) {
+    if prefix.starts_with(MAGIC) || prefix.starts_with(JOURNALED) {
         return Ok(true);
     }
     // Never interpret an unknown binary version or a broken signature as paths.
     if prefix == &MAGIC[..8]
         || prefix.starts_with(b"AIFSBIN") && prefix.get(8) == Some(&0xff)
         || prefix.get(8..16) == Some(&MAGIC[8..])
+        || prefix.get(8..16) == Some(&JOURNALED[8..])
     {
         return Err(invalid());
     }
@@ -174,8 +177,8 @@ pub(crate) fn write(store: &FileIndexStore, output: &mut BufWriter<File>) -> io:
     if directory.len() + blocks * ENTRY_BYTES > MAX_DIRECTORY {
         return Err(invalid());
     }
-    output.write_all(MAGIC)?;
-    let mut filter_position = MAGIC.len() as u64;
+    output.write_all(JOURNALED)?;
+    let mut filter_position = journal::BASE;
     output.seek(SeekFrom::Start(
         filter_position + blocks as u64 * FILTER_BYTES as u64,
     ))?;
@@ -204,7 +207,8 @@ pub(crate) fn write(store: &FileIndexStore, output: &mut BufWriter<File>) -> io:
     let len = u32::try_from(directory.len()).map_err(|_| invalid())?;
     output.write_all(&len.to_le_bytes())?;
     output.write_all(&crc32fast::hash(&directory).to_le_bytes())?;
-    output.write_all(END)
+    output.write_all(END)?;
+    journal::initialize(output)
 }
 
 struct Block {
@@ -234,6 +238,8 @@ impl Block {
 /// search fetches filter pages and matching blocks on demand.
 pub struct BinaryIndex {
     file: File,
+    base: u64,
+    journal: journal::Journal,
     blocks: Vec<Block>,
     count: usize,
     total: u64,
@@ -271,11 +277,11 @@ impl BinaryIndex {
         if !detect(&header[..n])? {
             return Ok(None);
         }
-        Self::from_file(file).map(Some)
+        Self::from_file(file, header == *JOURNALED).map(Some)
     }
 
-    pub(crate) fn from_file(mut file: File) -> io::Result<Self> {
-        let size = file.metadata()?.len();
+    pub(crate) fn from_file(mut file: File, journaled: bool) -> io::Result<Self> {
+        let (base, size, journal) = journal::Journal::open(&mut file, journaled)?;
         let footer = size.checked_sub(FOOTER_LEN).ok_or_else(invalid)?;
         file.seek(SeekFrom::Start(footer))?;
         let mut tail = [0; 16];
@@ -305,7 +311,7 @@ impl BinaryIndex {
         if n.checked_mul(ENTRY_BYTES) != Some(data.len()) {
             return Err(invalid());
         }
-        let mut offset = MAGIC.len() as u64 + n as u64 * FILTER_BYTES as u64;
+        let mut offset = base + n as u64 * FILTER_BYTES as u64;
         let mut blocks = Vec::with_capacity(n);
         for _ in 0..n {
             let size = word(&mut data)? as usize;
@@ -325,6 +331,8 @@ impl BinaryIndex {
         }
         Ok(Self {
             file,
+            base,
+            journal,
             blocks,
             count,
             total,
@@ -342,12 +350,12 @@ impl BinaryIndex {
 
     #[must_use]
     pub fn file_count(&self) -> usize {
-        self.count
+        self.journal.totals().map_or(self.count, |t| t.0)
     }
 
     #[must_use]
     pub fn total_size_bytes(&self) -> u64 {
-        self.total
+        self.journal.totals().map_or(self.total, |t| t.1)
     }
 
     pub(crate) fn into_scope(self) -> (Option<PathBuf>, Option<ScanOptions>) {
@@ -358,7 +366,7 @@ impl BinaryIndex {
     pub(crate) fn read_all(&mut self) -> io::Result<Vec<IndexedFile>> {
         // Follow the physical layout for a full refresh. Discard each validated
         // filter page immediately, then read all records with no per-block seeks.
-        self.file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
+        self.file.seek(SeekFrom::Start(self.base))?;
         let mut data = Vec::new();
         for blocks in self.blocks.chunks(PAGE_BLOCKS) {
             data.resize(blocks.len() * FILTER_BYTES, 0);
@@ -383,6 +391,18 @@ impl BinaryIndex {
         {
             return Err(invalid());
         }
+        if self.journal.totals().is_some() {
+            files.retain(|file| !self.journal.shadows(file.relative_path.as_normalized()));
+            self.journal.merge(&mut files, |_| true, usize::MAX);
+            if files.len() != self.file_count()
+                || files
+                    .iter()
+                    .try_fold(0_u64, |n, f| n.checked_add(f.size_bytes))
+                    != Some(self.total_size_bytes())
+            {
+                return Err(invalid());
+            }
+        }
         Ok(files)
     }
 
@@ -397,13 +417,16 @@ impl BinaryIndex {
         }
         let probe = Probe::new(query);
         let matches = name_predicate(query);
+        let include = |path: &str| {
+            matches(path.rsplit('/').next().unwrap_or_default()) && !self.journal.shadows(path)
+        };
         let mut data = Vec::new();
         let mut name = Vec::new();
-        for (p, blocks) in self.blocks.chunks(PAGE_BLOCKS).enumerate() {
+        'pages: for (p, blocks) in self.blocks.chunks(PAGE_BLOCKS).enumerate() {
             let mut temporary = None;
             let slot = self.pages.get_mut(p).unwrap_or(&mut temporary);
             if slot.is_none() {
-                let offset = MAGIC.len() as u64 + p as u64 * PAGE_BYTES as u64;
+                let offset = self.base + p as u64 * PAGE_BYTES as u64;
                 self.file.seek(SeekFrom::Start(offset))?;
                 let mut page = vec![0; blocks.len() * FILTER_BYTES].into_boxed_slice();
                 read_page(&mut self.file, blocks, &mut page)?;
@@ -437,12 +460,13 @@ impl BinaryIndex {
                     self.decoded_blocks += 1;
                 }
                 let rows = BLOCK_ROWS.min(self.count - start);
-                decode_block(input, rows, &mut name, &mut results, limit, &matches)?;
+                decode_block(input, rows, &mut name, &mut results, limit, include)?;
                 if results.len() == limit {
-                    return Ok(results);
+                    break 'pages;
                 }
             }
         }
+        self.journal.merge(&mut results, matches, limit);
         Ok(results)
     }
 }
@@ -470,7 +494,7 @@ fn decode_block(
         let path = decode_path(&mut input, name)?;
         let size_bytes = integer(&mut input)?;
         let modified_unix_seconds = integer(&mut input)?;
-        if matches(path.rsplit('/').next().unwrap_or_default()) {
+        if matches(path) {
             results.push(IndexedFile {
                 relative_path: PathId::from_user_path(path),
                 size_bytes,

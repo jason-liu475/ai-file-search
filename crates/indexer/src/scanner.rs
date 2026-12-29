@@ -82,13 +82,104 @@ impl Scanner {
         runtime_artifacts: &[PathBuf],
     ) -> io::Result<Vec<IndexedFile>> {
         let root = fs::canonicalize(root)?;
-        let index = resolve_index_path(index_path, false)?;
-        let runtime_artifacts = runtime_artifacts
-            .iter()
-            .map(|path| resolve_index_path(path, false))
-            .collect::<io::Result<BTreeSet<_>>>()?;
-        let artifacts = IndexArtifacts::new(&index, runtime_artifacts);
+        let mut artifacts = IndexArtifacts::resolve(index_path, runtime_artifacts)?;
+        // Full scans historically fall back to the adjacent lock spelling.
+        let _ = artifacts.resolve_lock();
         self.scan_with_artifacts(&root, Some(&artifacts))
+    }
+
+    /// Inspects 1..=1024 normalized, root-relative file paths without walking the tree.
+    /// Returns one result per distinct path, sorted by path. Missing and excluded
+    /// files have no record. A rename needs both the old and the new path.
+    /// Checks use path-based OS calls, not a snapshot of a concurrently changing tree.
+    ///
+    /// # Errors
+    /// Invalid paths, directories, links, reparse points and inspection errors
+    /// fail the whole batch. The root must exist even for deletion-only batches.
+    pub fn inspect_paths(
+        &self,
+        root: &Path,
+        index_path: &Path,
+        runtime_artifacts: &[PathBuf],
+        paths: &[String],
+    ) -> io::Result<Vec<(PathId, Option<IndexedFile>)>> {
+        if !(1..=1024).contains(&paths.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected 1..=1024 changed file paths",
+            ));
+        }
+        let mut unique = BTreeSet::new();
+        for path in paths {
+            if !path.split('/').all(valid_component) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "changed paths must be normalized relative file paths",
+                ));
+            }
+            unique.insert(path.as_str());
+        }
+
+        if !non_link_metadata(root)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "invalid scan root",
+            ));
+        }
+        let root = fs::canonicalize(root)?;
+        let mut artifacts = IndexArtifacts::resolve(index_path, runtime_artifacts)?;
+        artifacts.resolve_lock()?;
+        unique
+            .into_iter()
+            .map(|path| {
+                let id = PathId::from_user_path(path);
+                let file = match self.inspect_file(&root, &artifacts, &id) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    result => result?,
+                };
+                Ok((id, file))
+            })
+            .collect()
+    }
+
+    fn inspect_file(
+        &self,
+        root: &Path,
+        artifacts: &IndexArtifacts,
+        id: &PathId,
+    ) -> io::Result<Option<IndexedFile>> {
+        let mut path = root.to_path_buf();
+        let mut parts = id.as_normalized().split('/');
+        let name = parts.next_back().expect("validated file path");
+        for part in parts {
+            path.push(part);
+            if !inspect_component(&path)?.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "changed path ancestor is not a directory",
+                ));
+            }
+            if self.options.excludes(&path) {
+                return Ok(None);
+            }
+        }
+
+        path.push(name);
+        let metadata = inspect_component(&path)?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "changed path must be a regular file",
+            ));
+        }
+        if artifacts.excludes(&path) {
+            return Ok(None);
+        }
+        Ok(Some(IndexedFile {
+            relative_path: id.clone(),
+            size_bytes: metadata.len(),
+            modified_unix_seconds: modified_unix_seconds(&metadata)?,
+        }))
     }
 
     fn scan_with_artifacts(
@@ -136,13 +227,80 @@ impl Scanner {
                 files.push(IndexedFile {
                     relative_path: PathId::from_user_path(&relative_path),
                     size_bytes: metadata.len(),
-                    modified_unix_seconds: modified_unix_seconds(&metadata),
+                    modified_unix_seconds: modified_unix_seconds(&metadata).unwrap_or(0),
                 });
             }
         }
 
         Ok(())
     }
+}
+
+fn valid_component(name: &str) -> bool {
+    // Check the raw spelling before PathId or the OS can collapse aliases.
+    if name.trim().is_empty()
+        || name.ends_with(['.', ' '])
+        || name.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
+        || name.bytes().any(|b| b < 32)
+    {
+        return false;
+    }
+
+    // Windows device names remain reserved even with an extension.
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|suffix| {
+            matches!(suffix.as_bytes(), [b'1'..=b'9'])
+                || matches!(suffix, "\u{b9}" | "\u{b2}" | "\u{b3}")
+        })
+}
+
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.is_symlink()
+    }
+}
+
+fn non_link_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    if is_link(&metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "changed paths cannot traverse links or reparse points",
+        ));
+    }
+    Ok(metadata)
+}
+
+fn inspect_component(path: &Path) -> io::Result<fs::Metadata> {
+    let metadata = non_link_metadata(path)?;
+    // The root is already canonical. Compare each existing component before
+    // descending so a case or short-name alias cannot bypass directory policy.
+    #[cfg(windows)]
+    if fs::canonicalize(path)? != path {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "changed path does not match its on-disk spelling",
+        ));
+    }
+    Ok(metadata)
 }
 
 struct IndexArtifacts {
@@ -154,25 +312,35 @@ struct IndexArtifacts {
 }
 
 impl IndexArtifacts {
-    fn new(index: &Path, runtime_artifacts: BTreeSet<PathBuf>) -> Self {
-        let lock = adjacent_lock_path(index);
-        let lock =
-            if fs::symlink_metadata(&lock).is_ok_and(|metadata| metadata.file_type().is_file()) {
-                fs::canonicalize(&lock).unwrap_or(lock)
-            } else {
-                lock
-            };
+    fn resolve(index_path: &Path, runtime_artifacts: &[PathBuf]) -> io::Result<Self> {
+        let index = resolve_index_path(index_path, false)?;
+        let runtime_artifacts = runtime_artifacts
+            .iter()
+            .map(|path| resolve_index_path(path, false))
+            .collect::<io::Result<BTreeSet<_>>>()?;
         let runtime_publications = runtime_artifacts
             .iter()
             .map(|artifact| (artifact.clone(), publication_prefix(artifact)))
             .collect();
-        Self {
-            index: index.to_path_buf(),
-            lock,
-            publication_prefix: publication_prefix(index),
+        Ok(Self {
+            lock: adjacent_lock_path(&index),
+            publication_prefix: publication_prefix(&index),
+            index,
             runtime_artifacts,
             runtime_publications,
+        })
+    }
+
+    fn resolve_lock(&mut self) -> io::Result<()> {
+        match fs::symlink_metadata(&self.lock) {
+            Ok(metadata) if metadata.is_file() && !is_link(&metadata) => {
+                self.lock = fs::canonicalize(&self.lock)?;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
+        Ok(())
     }
 
     fn has_parent(&self, directory: &Path) -> bool {
@@ -216,10 +384,9 @@ fn matches_publication_namespace(path: &Path, artifact: &Path, prefix: &std::ffi
     }
 }
 
-fn modified_unix_seconds(metadata: &fs::Metadata) -> u64 {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |duration| duration.as_secs())
+fn modified_unix_seconds(metadata: &fs::Metadata) -> io::Result<u64> {
+    Ok(metadata
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs()))
 }

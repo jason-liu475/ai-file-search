@@ -13,6 +13,14 @@ impl RefreshSummary {
         old_files: impl IntoIterator<Item = &'old IndexedFile>,
         new_files: impl IntoIterator<Item = &'new IndexedFile>,
     ) -> Self {
+        Self::visit_changes(old_files, new_files, |_, _| {})
+    }
+
+    pub(crate) fn visit_changes<'old, 'new>(
+        old_files: impl IntoIterator<Item = &'old IndexedFile>,
+        new_files: impl IntoIterator<Item = &'new IndexedFile>,
+        mut change: impl FnMut(&IndexedFile, bool),
+    ) -> Self {
         let mut old_files = old_files.into_iter().peekable();
         let mut new_files = new_files.into_iter().peekable();
         let mut old = next_last_record(&mut old_files);
@@ -28,10 +36,12 @@ impl RefreshSummary {
                 {
                     Ordering::Less => {
                         summary.removed += 1;
+                        change(left, false);
                         old = next_last_record(&mut old_files);
                     }
                     Ordering::Greater => {
                         summary.added += 1;
+                        change(right, true);
                         new = next_last_record(&mut new_files);
                     }
                     Ordering::Equal => {
@@ -41,17 +51,20 @@ impl RefreshSummary {
                             summary.unchanged += 1;
                         } else {
                             summary.updated += 1;
+                            change(right, true);
                         }
                         old = next_last_record(&mut old_files);
                         new = next_last_record(&mut new_files);
                     }
                 },
-                (Some(_), None) => {
+                (Some(left), None) => {
                     summary.removed += 1;
+                    change(left, false);
                     old = next_last_record(&mut old_files);
                 }
-                (None, Some(_)) => {
+                (None, Some(right)) => {
                     summary.added += 1;
+                    change(right, true);
                     new = next_last_record(&mut new_files);
                 }
                 (None, None) => break,

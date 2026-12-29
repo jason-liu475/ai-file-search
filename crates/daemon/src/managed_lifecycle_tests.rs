@@ -1,6 +1,8 @@
 use super::*;
 use std::fs;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 #[cfg(windows)]
 #[test]
@@ -134,131 +136,392 @@ fn service_identity_checks_pid_index_endpoint_and_configuration() {
     assert!(!identity_matches(&json!({"status":"ok"}), &state));
 }
 
+const TEST_BOUND: Duration = Duration::from_secs(3);
+
+struct TestServer {
+    incoming: mpsc::Sender<DuplexStream>,
+    task: JoinHandle<io::Result<()>>,
+}
+
+impl managed_ipc::Listener for mpsc::Receiver<DuplexStream> {
+    type Stream = DuplexStream;
+
+    async fn accept(&mut self) -> io::Result<Self::Stream> {
+        self.recv()
+            .await
+            .ok_or_else(|| io::ErrorKind::ConnectionAborted.into())
+    }
+}
+
+impl TestServer {
+    fn start(
+        identity: &ServiceState,
+        session: ManagedSession,
+        instance: ServiceInstanceGuard,
+    ) -> Self {
+        let identity = identity.clone();
+        let (incoming, mut connections) = mpsc::channel(1);
+        let task = tokio::spawn(async move {
+            let result = managed_ipc::serve(&identity, session, &mut connections).await;
+            drop(instance);
+            result
+        });
+        Self { incoming, task }
+    }
+
+    async fn connect(&self) -> DuplexStream {
+        let (client, stream) = duplex(4096);
+        self.incoming.send(stream).await.unwrap();
+        client
+    }
+
+    async fn request(&self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let line = json!({"id": 17, "method": method, "params": params}).to_string();
+        let response = timeout(TEST_BOUND, async {
+            send_json_request(self.connect().await, &line)
+                .await
+                .unwrap()
+        })
+        .await
+        .expect("request blocked");
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["id"], 17);
+        response
+    }
+
+    async fn shutdown(&self, identity: &ServiceState) {
+        let request = json!({"service":service_identity(identity)});
+        let reply = self.request("shutdown", request).await;
+        assert_eq!(reply["result"]["status"], "shutting_down");
+    }
+
+    async fn wait(self) {
+        timeout(TEST_BOUND, self.task)
+            .await
+            .expect("server did not shut down")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+impl Fixture {
+    fn instance(&self) -> ServiceInstanceGuard {
+        ServiceInstanceGuard::acquire(&self.path.join("state.json")).unwrap()
+    }
+
+    fn serve(&self) -> (ServiceState, TestServer) {
+        let guard = IndexWriterGuard::acquire(&self.index).unwrap();
+        let identity = test_identity(guard.index_path());
+        let session = ManagedSession::new(guard, vec![], None, None);
+        let server = TestServer::start(&identity, session, self.instance());
+        (identity, server)
+    }
+}
+
 #[tokio::test]
 async fn managed_ping_reports_identity_without_changing_direct_ping() {
     let fixture = Fixture::new("identity");
-    let mut guard = IndexWriterGuard::acquire(&fixture.index).unwrap();
-    let identity = test_identity(guard.index_path());
-    let (mut client, server) = duplex(4096);
-    client
-        .write_all(b"{\"id\":1,\"method\":\"ping\"}\n")
-        .await
-        .unwrap();
-    let status = handle_managed_connection(
-        &mut guard,
-        server,
-        &identity,
-        &[],
-        &mut ManagedSession::new(None, None),
-    )
-    .await
-    .unwrap();
-    assert_eq!(status, StreamStatus::ClientDisconnected);
-    let mut response = String::new();
-    client.read_to_string(&mut response).await.unwrap();
+    let (identity, server) = fixture.serve();
     assert_eq!(
-        response_result(&response).unwrap(),
+        server.request("ping", json!({})).await["result"],
         json!({"status":"ok","service":service_identity(&identity)})
     );
     assert_eq!(
         handle_json_line(&fixture.index, r#"{"id":1,"method":"ping"}"#).result,
         Some(json!({"status":"ok"}))
     );
+    server.shutdown(&identity).await;
+    server.wait().await;
 }
 
 #[tokio::test]
 async fn targeted_shutdown_rejects_mismatched_identity_without_releasing_writer() {
     let fixture = Fixture::new("mismatch");
-    let mut guard = IndexWriterGuard::acquire(&fixture.index).unwrap();
-    let identity = test_identity(guard.index_path());
-    let (mut client, server) = duplex(4096);
+    let (identity, server) = fixture.serve();
     let mut target = service_identity(&identity);
     target["instance_id"] = json!("previous-generation-with-same-pid");
-    let request = format!(
-        "{}\n",
-        json!({"id":1,"method":"shutdown","params":{"service":target}})
-    );
-    client.write_all(request.as_bytes()).await.unwrap();
-    assert_eq!(
-        handle_managed_connection(
-            &mut guard,
-            server,
-            &identity,
-            &[],
-            &mut ManagedSession::new(None, None)
-        )
-        .await
-        .unwrap(),
-        StreamStatus::ClientDisconnected
-    );
-    let mut response = String::new();
-    client.read_to_string(&mut response).await.unwrap();
-    assert!(response_result(&response).is_err());
-    assert!(response.contains("service identity mismatch"));
+    let response = server.request("shutdown", json!({"service":target})).await;
+    assert_eq!(response["error"]["message"], "service identity mismatch");
     assert!(IndexWriterGuard::acquire(&fixture.index).is_err());
+    server.shutdown(&identity).await;
+    server.wait().await;
 }
 
 #[tokio::test]
 async fn valid_shutdown_is_honored_when_response_reader_disconnects() {
     let fixture = Fixture::new("disconnected-shutdown");
-    let mut guard = IndexWriterGuard::acquire(&fixture.index).unwrap();
-    let identity = test_identity(guard.index_path());
-    let (mut client, server) = duplex(4096);
+    let (identity, server) = fixture.serve();
+    let mut client = server.connect().await;
     let request = format!(
         "{}\n",
         json!({"id":1,"method":"shutdown","params":{"service":service_identity(&identity)}})
     );
     client.write_all(request.as_bytes()).await.unwrap();
     drop(client);
-    assert_eq!(
-        handle_managed_connection(
-            &mut guard,
-            server,
-            &identity,
-            &[],
-            &mut ManagedSession::new(None, None)
-        )
-        .await
-        .unwrap(),
-        StreamStatus::ShutdownRequested
-    );
+    server.wait().await;
 }
 
 #[tokio::test]
 async fn incomplete_managed_request_cannot_run_a_write_or_release_writer() {
     let fixture = Fixture::new("incomplete");
-    let mut guard = IndexWriterGuard::acquire(&fixture.index).unwrap();
-    let mut store = FileIndexWriter::new(&mut guard);
-    store.set_root_path(&fixture.path);
-    store.set_scan_policy(ScanOptions::default());
-    store.save().unwrap();
-    drop(store);
+    {
+        let mut guard = IndexWriterGuard::acquire(&fixture.index).unwrap();
+        let mut store = FileIndexWriter::new(&mut guard);
+        store.set_root_path(&fixture.path);
+        store.set_scan_policy(ScanOptions::default());
+        store.save().unwrap();
+    }
     let before = fs::read(&fixture.index).unwrap();
-    let identity = test_identity(guard.index_path());
-    let (mut client, server) = duplex(4096);
+    let (identity, server) = fixture.serve();
+    let mut client = server.connect().await;
     client
         .write_all(b"{\"id\":1,\"method\":\"reindex\"}")
         .await
         .unwrap();
-    drop(client);
-    assert_eq!(
-        handle_managed_connection(
-            &mut guard,
-            server,
-            &identity,
-            &[],
-            &mut ManagedSession::new(None, None)
-        )
-        .await
-        .unwrap_err()
-        .kind(),
-        io::ErrorKind::InvalidData
-    );
+    client.shutdown().await.unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.is_empty());
     assert_eq!(fs::read(&fixture.index).unwrap(), before);
     assert!(IndexWriterGuard::acquire(&fixture.index).is_err());
+    server.shutdown(&identity).await;
+    server.wait().await;
 }
 
-fn test_identity(index: &Path) -> ServiceState {
+const SCANS: [&str; 4] = ["refresh", "reindex", "index_status", "refresh_paths"];
+
+struct BlockedWorker {
+    started: oneshot::Receiver<std::thread::ThreadId>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+impl Fixture {
+    fn controlled(&self, seconds: Option<u64>) -> (ServiceState, ManagedSession, BlockedWorker) {
+        let root = self.path.join("root");
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let policy = ScanOptions::default();
+        let mut guard = IndexWriterGuard::acquire(&self.index).unwrap();
+        let mut writer = FileIndexWriter::new(&mut guard);
+        writer.use_binary_format();
+        writer.set_root_path(&root);
+        writer.set_scan_policy(policy.clone());
+        writer.save().unwrap();
+        fs::write(root.join("fresh"), b"new").unwrap();
+        let mut identity = test_identity(guard.index_path());
+        identity.auto_refresh_seconds = seconds;
+        let scope = seconds.map(|_| AutoScope { root, policy });
+        let mut session = ManagedSession::new(guard, vec![], seconds, scope);
+        let (entered, started) = oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        session.before_next_job(move || {
+            let _ = entered.send(std::thread::current().id());
+            // A timeout is a test failure, not an alternative way to unblock the scan.
+            gate.recv_timeout(Duration::from_secs(10))
+                .expect("worker not released");
+        });
+        (identity, session, BlockedWorker { started, release })
+    }
+
+    fn assert_owned(&self, active: bool) {
+        let state = self.path.join("state.json");
+        assert_eq!(
+            ServiceCoordination::instance_active(&state).unwrap(),
+            active
+        );
+        assert_eq!(IndexWriterGuard::acquire(&self.index).is_err(), active);
+    }
+}
+
+impl BlockedWorker {
+    async fn wait(&mut self) {
+        let thread = timeout(TEST_BOUND, &mut self.started)
+            .await
+            .expect("scan did not start")
+            .unwrap();
+        assert_ne!(thread, std::thread::current().id());
+    }
+}
+
+impl TestServer {
+    async fn start_scan(&self, method: &str) -> DuplexStream {
+        let params = if method == "refresh_paths" {
+            json!({"paths":["fresh"]})
+        } else {
+            json!({})
+        };
+        let mut client = self.connect().await;
+        let line = format!("{}\n", json!({"id":1, "method":method, "params":params}));
+        client.write_all(line.as_bytes()).await.unwrap();
+        client
+    }
+
+    async fn assert_responsive(&self, identity: &ServiceState) {
+        assert_eq!(
+            self.request("ping", json!({})).await["result"]["service"],
+            service_identity(identity)
+        );
+        assert_eq!(self.request("stats", json!({})).await["result"]["files"], 0);
+        assert_eq!(
+            self.request("search", json!({"query":"fresh"})).await["result"]["files"],
+            json!([])
+        );
+        let status = self.request("refresh_status", json!({})).await;
+        assert_eq!(
+            status["result"]["enabled"],
+            identity.auto_refresh_seconds.is_some()
+        );
+        let methods = self.request("methods", json!({})).await;
+        assert!(
+            methods["result"]["methods"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["name"] == "refresh_paths")
+        );
+        for method in SCANS {
+            let reply = self.request(method, json!({"paths":["fresh"]})).await;
+            assert_eq!(reply["error"]["message"], "index scan busy", "{method}");
+        }
+    }
+}
+
+async fn final_result(mut client: DuplexStream) -> serde_json::Value {
+    let mut response = String::new();
+    timeout(TEST_BOUND, client.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    response_result(&response).unwrap_or_else(|_| panic!("bad scan response: {response}"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn saturated_listener_resumes_after_a_client_disconnects() {
+    let fixture = Fixture::new("capacity");
+    let (identity, server) = fixture.serve();
+    let mut idle = Vec::new();
+    for _ in 0..managed_ipc::MAX_CONNECTIONS {
+        idle.push(server.connect().await);
+    }
+    let mut queued = server.connect().await;
+    queued
+        .write_all(b"{\"id\":1,\"method\":\"ping\"}\n")
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(50), queued.read_u8())
+            .await
+            .is_err()
+    );
+    drop(idle.pop());
+    assert_eq!(
+        final_result(queued).await["service"],
+        service_identity(&identity)
+    );
+    server.shutdown(&identity).await;
+    server.wait().await;
+}
+
+#[tokio::test]
+async fn each_manual_scan_keeps_reads_live_rejects_competitors_and_replies_after_completion() {
+    for method in SCANS {
+        let fixture = Fixture::new(method);
+        let (identity, session, mut worker) = fixture.controlled(None);
+        let server = TestServer::start(&identity, session, fixture.instance());
+        assert_eq!(
+            server.request("stats", json!({})).await["result"]["files"],
+            0
+        );
+        let mut client = server.start_scan(method).await;
+        worker.wait().await;
+        let _idle = server.connect().await;
+        server.assert_responsive(&identity).await;
+        tokio::select! {
+            biased;
+            _ = client.read_u8() => panic!("early {method} reply or disconnect"),
+            () = std::future::ready(()) => {}
+        }
+        worker.release.send(()).unwrap();
+        assert_eq!(final_result(client).await["added"], 1, "{method}");
+        let expected = usize::from(method != "index_status");
+        assert_eq!(
+            server.request("stats", json!({})).await["result"]["files"],
+            expected
+        );
+        let search = server.request("search", json!({"query":"fresh"})).await;
+        assert_eq!(
+            search["result"]["files"].as_array().unwrap().len(),
+            expected
+        );
+        server.shutdown(&identity).await;
+        server.wait().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_scan_keeps_ipc_live_and_shutdown_holds_both_locks_until_publication() {
+    let fixture = Fixture::new("auto-drain");
+    let (identity, session, mut worker) = fixture.controlled(Some(30));
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::time::resume();
+    let server = TestServer::start(&identity, session, fixture.instance());
+    worker.wait().await;
+    server.assert_responsive(&identity).await;
+    server.shutdown(&identity).await;
+    assert!(!server.task.is_finished());
+    fixture.assert_owned(true);
+    worker.release.send(()).unwrap();
+    server.wait().await;
+    fixture.assert_owned(false);
+    assert_eq!(
+        FileIndexStore::open(&fixture.index).unwrap().file_count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn shutdown_drains_manual_refresh_and_delivers_its_final_reply() {
+    let fixture = Fixture::new("manual-drain");
+    let (identity, session, mut worker) = fixture.controlled(None);
+    let server = TestServer::start(&identity, session, fixture.instance());
+    let client = server.start_scan("refresh").await;
+    worker.wait().await;
+    server.shutdown(&identity).await;
+    assert!(!server.task.is_finished());
+    fixture.assert_owned(true);
+    worker.release.send(()).unwrap();
+    assert_eq!(final_result(client).await["added"], 1);
+    server.wait().await;
+    fixture.assert_owned(false);
+}
+
+#[tokio::test]
+async fn listener_error_and_disconnected_caller_do_not_detach_a_scan() {
+    let fixture = Fixture::new("error-drain");
+    let (identity, session, mut worker) = fixture.controlled(None);
+    let server = TestServer::start(&identity, session, fixture.instance());
+    let client = server.start_scan("refresh").await;
+    worker.wait().await;
+    drop(client);
+    drop(server.incoming);
+    tokio::task::yield_now().await;
+    assert!(!server.task.is_finished());
+    fixture.assert_owned(true);
+    worker.release.send(()).unwrap();
+    let err = timeout(TEST_BOUND, server.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+    fixture.assert_owned(false);
+    assert_eq!(
+        FileIndexStore::open(&fixture.index).unwrap().file_count(),
+        1
+    );
+}
+
+pub(super) fn test_identity(index: &Path) -> ServiceState {
     ServiceState {
         endpoint: "test-endpoint".into(),
         pid: std::process::id(),

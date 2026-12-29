@@ -130,11 +130,11 @@ fn empty_snapshot_and_binary_only_paths_round_trip() {
 fn corrupt_blocks_filters_and_directory_never_turn_into_silent_misses() {
     let fixture = TestFile::create("damaged", 1200);
     let good = std::fs::read(&fixture.0).unwrap();
-    let records = MAGIC.len() + 3 * FILTER_BYTES;
+    let records = usize::try_from(journal::BASE).unwrap() + 3 * FILTER_BYTES;
     for offset in [
         0,
         7,
-        MAGIC.len() + 1,
+        usize::try_from(journal::BASE).unwrap() + 1,
         records + 3,
         good.len() - 18,
         good.len() - 1,
@@ -186,4 +186,204 @@ fn length_and_integer_decoding_reject_overflow_before_allocation() {
     assert!(integer(&mut bytes).is_err());
     let mut bytes = &[255, 255, 255, 255][..];
     assert!(string(&mut bytes).is_err());
+}
+
+fn file_name(i: usize) -> String {
+    format!("{:06}/Message-{i:07}-\u{6587}\u{4ef6}\u{130}.txt", i / 1000)
+}
+
+#[test]
+fn journal_merges_cross_block_changes_and_keeps_old_readers_stable() {
+    let fixture = TestFile::create("change", 4097);
+    let root = fixture.0.parent().unwrap();
+    let mut old = fixture.open();
+    let before = std::fs::read(&fixture.0).unwrap();
+    let mut guard = IndexWriterGuard::acquire(&fixture.0).unwrap();
+    std::fs::create_dir(root.join("000004")).unwrap();
+    std::fs::write(root.join(file_name(4096)), b"new").unwrap();
+    std::fs::write(root.join("!first"), b"abcde").unwrap();
+    let paths = [
+        "!first".into(),
+        file_name(0),
+        file_name(511),
+        file_name(512),
+        file_name(4096),
+        file_name(4096),
+        "absent".into(),
+    ];
+    let summary = guard.refresh_paths(&paths, &[]).unwrap();
+    assert_eq!(
+        (
+            summary.added,
+            summary.removed,
+            summary.updated,
+            summary.unchanged
+        ),
+        (1, 3, 1, 1)
+    );
+    let after = std::fs::read(&fixture.0).unwrap();
+    let base = usize::try_from(journal::BASE).unwrap();
+    assert_eq!(&before[base..], &after[base..before.len()]);
+    assert!((1..512).contains(&(after.len() - before.len())));
+    let mut new = fixture.open();
+    assert_eq!(new.file_count(), 4095);
+    assert_eq!(
+        new.total_size_bytes(),
+        old.total_size_bytes() + 5 + 3 - 1 - 512 - 513 - 4097
+    );
+    assert_eq!(
+        old.search("", 1).unwrap()[0].relative_path.as_normalized(),
+        file_name(0)
+    );
+    assert_eq!(old.search("0004096", 1).unwrap()[0].size_bytes, 4097);
+    assert_eq!(new.search("0004096", 1).unwrap()[0].size_bytes, 3);
+    assert_eq!(
+        new.search("", 1).unwrap()[0].relative_path.as_normalized(),
+        "!first"
+    );
+    let all = FileIndexStore::open(&fixture.0).unwrap();
+    for limit in [0, 1, 511, 512, 4097, usize::MAX] {
+        for query in ["", "message", "!first", "0000512", "\u{130}"] {
+            assert_eq!(
+                new.search(query, limit).unwrap(),
+                all.matching_files(query)
+                    .take(limit)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    assert_eq!(guard.refresh_paths(&paths, &[]).unwrap().unchanged, 6);
+    assert_eq!(std::fs::read(&fixture.0).unwrap(), after);
+    std::fs::rename(root.join("!first"), root.join("zzz")).unwrap();
+    let summary = guard
+        .refresh_paths(&["!first".into(), "zzz".into()], &[])
+        .unwrap();
+    assert_eq!((summary.added, summary.removed), (1, 1));
+    assert_eq!(new.search("!first", 1).unwrap().len(), 1);
+    assert_eq!(fixture.open().search("zzz", 1).unwrap().len(), 1);
+    assert_eq!(fixture.open().search("!first", 1).unwrap().len(), 0);
+}
+
+#[test]
+fn journal_ignores_unpublished_bytes_and_torn_slot_but_rejects_bad_payload() {
+    let fixture = TestFile::create("partial", 0);
+    let root = fixture.0.parent().unwrap();
+    let mut guard = IndexWriterGuard::acquire(&fixture.0).unwrap();
+    for path in ["a", "b"] {
+        std::fs::write(root.join(path), path).unwrap();
+        guard.refresh_paths(&[path.into()], &[]).unwrap();
+    }
+    let mut saved = std::fs::read(&fixture.0).unwrap();
+    assert_eq!(fixture.open().file_count(), 2);
+    let mut tail = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.0)
+        .unwrap();
+    tail.write_all(b"uncommitted").unwrap();
+    drop(tail);
+    assert_eq!(fixture.open().file_count(), 2);
+    let mut torn = saved.clone();
+    torn[4096..4103].fill(0xff);
+    std::fs::write(&fixture.0, torn).unwrap();
+    let mut fallback = fixture.open();
+    assert_eq!(fallback.file_count(), 1);
+    assert_eq!(fallback.search("a", 1).unwrap().len(), 1);
+    assert!(fallback.search("b", 1).unwrap().is_empty());
+    *saved.last_mut().unwrap() ^= 1;
+    std::fs::write(&fixture.0, saved).unwrap();
+    assert!(BinaryIndex::open(&fixture.0).is_err());
+    assert!(guard.refresh_paths(&["b".into()], &[]).is_err());
+}
+
+#[test]
+fn journal_migrates_original_page02_only_on_first_changed_batch() {
+    let fixture = TestFile::create("legacy", 1100);
+    let base = usize::try_from(journal::BASE).unwrap();
+    let bytes = std::fs::read(&fixture.0).unwrap();
+    let mut legacy = MAGIC.to_vec();
+    legacy.extend_from_slice(&bytes[base..]);
+    std::fs::write(&fixture.0, &legacy).unwrap();
+    let mut guard = IndexWriterGuard::acquire(&fixture.0).unwrap();
+    assert_eq!(fixture.open().search("0001099", 1).unwrap().len(), 1);
+    assert_eq!(
+        guard
+            .refresh_paths(&["absent".into()], &[])
+            .unwrap()
+            .unchanged,
+        1
+    );
+    assert_eq!(std::fs::read(&fixture.0).unwrap(), legacy);
+    assert_eq!(
+        guard
+            .refresh_paths(&[file_name(1000)], &[])
+            .unwrap()
+            .removed,
+        1
+    );
+    assert!(std::fs::read(&fixture.0).unwrap().starts_with(JOURNALED));
+    assert_eq!(fixture.open().file_count(), 1099);
+    assert!(fixture.open().search("0001000", 1).unwrap().is_empty());
+    assert_eq!(fixture.open().search("0001099", 1).unwrap().len(), 1);
+}
+
+#[test]
+fn journal_concurrent_readers_never_mix_committed_batches() {
+    let fixture = TestFile::create("concurrent", 0);
+    let root = fixture.0.parent().unwrap();
+    let mut guard = IndexWriterGuard::acquire(&fixture.0).unwrap();
+    let gate = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let paths = ["one".to_owned(), "two".to_owned()];
+            gate.wait();
+            for n in 1..=48 {
+                for path in &paths {
+                    std::fs::write(root.join(path), vec![0; n]).unwrap();
+                }
+                guard.refresh_paths(&paths, &[]).unwrap();
+            }
+        });
+        gate.wait();
+        let mut rounds = 0;
+        while !writer.is_finished() || rounds < 10 {
+            let mut view = fixture.open();
+            let files = view.search("", 10).unwrap();
+            assert_eq!(view.file_count(), files.len());
+            if !files.is_empty() {
+                assert_eq!(files.len(), 2);
+                assert_eq!(files[0].size_bytes, files[1].size_bytes);
+                assert_eq!(view.total_size_bytes(), files[0].size_bytes * 2);
+            }
+            rounds += 1;
+            std::thread::yield_now();
+        }
+        writer.join().unwrap();
+    });
+    assert_eq!(fixture.open().total_size_bytes(), 96);
+}
+
+#[test]
+fn journal_compaction_keeps_last_changes_and_original_policy() {
+    let fixture = TestFile::create("compact", 5000);
+    let mut guard = IndexWriterGuard::acquire(&fixture.0).unwrap();
+    for start in (0..4096).step_by(1024) {
+        let paths: Vec<_> = (start..start + 1024).map(file_name).collect();
+        assert_eq!(guard.refresh_paths(&paths, &[]).unwrap().removed, 1024);
+    }
+    let mut previous = fixture.open();
+    assert_eq!(previous.file_count(), 904);
+    assert!(previous.journal.totals().is_some());
+    guard.refresh_paths(&[file_name(4096)], &[]).unwrap();
+    let mut next = fixture.open();
+    assert!(next.journal.totals().is_none());
+    assert_eq!(next.file_count(), 903);
+    assert_eq!(next.policy, previous.policy);
+    assert_eq!(next.root, previous.root);
+    assert_eq!(previous.search("0004096", 1).unwrap().len(), 1);
+    assert!(next.search("0004096", 1).unwrap().is_empty());
+    assert_eq!(
+        next.search("", 1).unwrap()[0].relative_path.as_normalized(),
+        file_name(4097)
+    );
 }

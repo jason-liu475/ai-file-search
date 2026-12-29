@@ -41,6 +41,16 @@ pub fn run(args: impl IntoIterator<Item = impl AsRef<str>>) -> CliResult {
             &parsed.positionals[1],
             parsed.requested_scan_options(),
         ),
+        Some("refresh-paths")
+            if (2..=1025).contains(&parsed.positionals.len())
+                && parsed.excluded_names.is_empty() =>
+        {
+            refresh_paths(
+                &parsed.positionals[0],
+                &parsed.positionals[1..],
+                parsed.output_format(),
+            )
+        }
         Some("status") if parsed.positionals.len() == 2 => status(
             &parsed.positionals[0],
             &parsed.positionals[1],
@@ -411,6 +421,30 @@ fn status(
     }
 }
 
+fn refresh_paths(index: &str, paths: &[String], format: OutputFormat) -> CliResult {
+    let result = IndexWriterGuard::acquire(Path::new(index))
+        .and_then(|mut guard| guard.refresh_paths(paths, &[]));
+    match result {
+        Ok(summary) => {
+            let count = summary.added + summary.removed + summary.updated + summary.unchanged;
+            let stdout = match format {
+                OutputFormat::Text => format_summary("inspected", count, &summary),
+                OutputFormat::Json => format_json_summary(count, &summary),
+            };
+            CliResult {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            }
+        }
+        Err(error) => CliResult {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("incremental refresh failed: {error}\n"),
+        },
+    }
+}
+
 fn refresh(root: &str, index_path: &str, requested_options: Option<ScanOptions>) -> CliResult {
     let root = Path::new(root);
     let mut guard = match IndexWriterGuard::acquire(Path::new(index_path)) {
@@ -466,9 +500,15 @@ fn refresh(root: &str, index_path: &str, requested_options: Option<ScanOptions>)
     };
     let file_count = files.len();
     let summary = RefreshSummary::compare_ordered(store.iter_files(), files.iter());
-    store.set_root_path(&root);
-    store.replace_all(files);
-    if let Err(error) = store.save() {
+    let publish = store.try_publish_scan(&root, &files).and_then(|published| {
+        if published {
+            return Ok(());
+        }
+        store.set_root_path(&root);
+        store.replace_all(files);
+        store.save()
+    });
+    if let Err(error) = publish {
         return CliResult {
             exit_code: 1,
             stdout: String::new(),
@@ -518,7 +558,7 @@ fn usage_error() -> CliResult {
     CliResult {
         exit_code: 2,
         stdout: String::new(),
-        stderr: "usage: ai-file-search <search <root> <query> [--exclude-name <name>...]|index <root> <index-file> [--exclude-name <name>...] [--binary]|refresh <root> <index-file> [--exclude-name <name>...]|status <root> <index-file> [--exclude-name <name>...] [--json]|stats <index-file> [--json]|query <index-file> <query> [--json]|bench <root> <query> [--exclude-name <name>...]|fixture <root> <count>>\n".to_owned(),
+        stderr: "usage: ai-file-search <search <root> <query> [--exclude-name <name>...]|index <root> <index-file> [--exclude-name <name>...] [--binary]|refresh <root> <index-file> [--exclude-name <name>...]|refresh-paths <index-file> <path>... [--json]|status <root> <index-file> [--exclude-name <name>...] [--json]|stats <index-file> [--json]|query <index-file> <query> [--json]|bench <root> <query> [--exclude-name <name>...]|fixture <root> <count>>\n".to_owned(),
     }
 }
 

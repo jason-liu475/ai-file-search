@@ -9,6 +9,56 @@ use ai_file_search_indexer::{
 use ai_file_search_protocol::Response;
 
 #[test]
+fn refresh_paths_rejects_invalid_batches_and_never_trusts_external_metadata() {
+    let fixture = TestDir::new("partial");
+    let path = fixture.path().join("index");
+    let root = fixture.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("data"), "new").unwrap();
+    {
+        let mut guard = IndexWriterGuard::acquire(&path).unwrap();
+        let mut writer = FileIndexWriter::new(&mut guard);
+        writer.use_binary_format();
+        writer.set_root_path(fs::canonicalize(&root).unwrap());
+        writer.set_scan_policy(ScanOptions::default());
+        writer.save().unwrap();
+    }
+    let before = fs::read(&path).unwrap();
+    let call = |params: serde_json::Value| {
+        handle_json_line(
+            &path,
+            &serde_json::json!({"id":9,"method":"refresh_paths","params":params}).to_string(),
+        )
+    };
+    for params in [
+        serde_json::json!({"paths":[]}),
+        serde_json::json!({"paths":[1]}),
+        serde_json::json!({"paths":["data","../unsafe"]}),
+        serde_json::json!({"paths":["data"],"root":"."}),
+        serde_json::json!({"paths":["data"],"size_bytes":0}),
+    ] {
+        assert!(call(params).error.is_some());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    let guard = IndexWriterGuard::acquire(&path).unwrap();
+    assert!(
+        call(serde_json::json!({"paths":["data"]}))
+            .error
+            .unwrap()
+            .message
+            .contains("busy")
+    );
+    drop(guard);
+    assert_eq!(
+        call(serde_json::json!({"paths":["data","data"]}))
+            .result
+            .unwrap()["added"],
+        1
+    );
+    assert_eq!(FileIndexStore::open(&path).unwrap().total_size_bytes(), 3);
+}
+
+#[test]
 fn handler_returns_index_stats() {
     let fixture = TestDir::new("handler_returns_index_stats");
     let index_path = fixture.path().join("index.txt");
@@ -108,6 +158,7 @@ fn handler_returns_method_catalog() {
             "{\"name\":\"refresh_status\",\"params\":{}},",
             "{\"name\":\"index_status\",\"params\":{\"exclude_names\":\"optional string array\",\"root\":\"optional string with stored root metadata (if supplied, must match); otherwise required\"}},",
             "{\"name\":\"refresh\",\"params\":{\"exclude_names\":\"optional string array\",\"root\":\"optional string; must match stored root\"}},",
+            "{\"name\":\"refresh_paths\",\"params\":{\"paths\":[\"relative/file\"]}},",
             "{\"name\":\"reindex\",\"params\":{\"exclude_names\":\"optional string array\",\"root\":\"optional string; must match stored root\"}},",
             "{\"name\":\"search\",\"params\":{\"limit\":\"optional u64 default 20\",\"query\":\"string\"}},",
             "{\"name\":\"shutdown\",\"params\":{}},",

@@ -1,5 +1,7 @@
 mod bounded_io;
+mod incremental;
 mod managed;
+mod managed_ipc;
 mod scheduler;
 pub mod service;
 
@@ -246,6 +248,17 @@ async fn wait_for_service_shutdown(state: &ServiceState, state_path: &Path) -> C
                         Ok(Err(error)) if endpoint_is_unavailable(&error) => {
                             return remove_service_state(state_path, state);
                         }
+                        // A cancelled pending pipe can still accept a final
+                        // connection before the OS retires it. A disconnect
+                        // is not proof of absence: retry under the same deadline.
+                        Ok(Err(error))
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::UnexpectedEof
+                                    | io::ErrorKind::BrokenPipe
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::ConnectionAborted
+                            ) => {}
                         _ => {
                             return service_status_result(
                                 &ServiceStatus::Unresponsive(Some(state.clone())),
@@ -787,7 +800,7 @@ pub async fn service_run(
             return 1;
         }
     };
-    let mut guard = match acquire_service_writer(index_path) {
+    let guard = match acquire_service_writer(index_path) {
         Ok(guard) => guard,
         Err(result) => {
             eprint!("{}", result.stderr);
@@ -827,17 +840,17 @@ pub async fn service_run(
         auto_refresh_seconds,
         instance_id: Some(new_instance_id()),
     };
+    // The server drains its worker and drops the writer before stop can
+    // observe that the instance lock has been released.
     let result = serve_managed_ipc(
-        &mut guard,
+        guard,
         &identity,
-        &instance.artifact_paths(),
+        instance.artifact_paths(),
         &state_path,
         scope,
     )
     .await;
-    // Release the index before instance ownership: absence of instance ownership
-    // is used by stop to confirm that this child's writer has finished.
-    drop(guard);
+    drop(instance);
     match result {
         Ok(()) => 0,
         Err(error) => {
@@ -847,129 +860,29 @@ pub async fn service_run(
     }
 }
 
-async fn handle_managed_connection<S>(
-    guard: &mut IndexWriterGuard,
-    mut stream: S,
-    identity: &ServiceState,
-    artifacts: &[PathBuf],
-    session: &mut ManagedSession,
-) -> io::Result<StreamStatus>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let line = bounded_io::read_request(&mut stream).await?;
-    let outcome = match Request::from_json_line(&line) {
-        Ok(request) if request.method == "ping" => HandlerOutcome {
-            response: Response::success(
-                request.id,
-                json!({"status":"ok","service":service_identity(identity)}),
-            ),
-            shutdown_requested: false,
-        },
-        Ok(request)
-            if request.method == "shutdown"
-                && request
-                    .params
-                    .get("service")
-                    .is_some_and(|target| !identity_matches(target, identity)) =>
-        {
-            HandlerOutcome {
-                response: Response::error(request.id, "service identity mismatch"),
-                shutdown_requested: false,
-            }
-        }
-        Ok(request) => dispatch(
-            &identity.index_path,
-            &request,
-            Some(guard),
-            artifacts,
-            Some(session),
-        ),
-        Err(error) => invalid_request(&error),
-    };
-    let written = bounded_io::write_response(&mut stream, &outcome.response.to_json_line()).await;
-    if outcome.shutdown_requested {
-        return Ok(StreamStatus::ShutdownRequested);
-    }
-    written?;
-    Ok(StreamStatus::ClientDisconnected)
-}
-
-#[cfg(windows)]
 async fn serve_managed_ipc(
-    guard: &mut IndexWriterGuard,
+    guard: IndexWriterGuard,
     identity: &ServiceState,
-    artifacts: &[PathBuf],
-    _state_path: &Path,
-    scope: Option<AutoScope>,
-) -> io::Result<()> {
-    let endpoint = pipe_name(&identity.endpoint);
-    let mut pending = ai_file_search_platform::create_private_pipe(&endpoint, true)?;
-    let mut session = ManagedSession::new(identity.auto_refresh_seconds, scope);
-    loop {
-        if let Err(error) = session
-            .next_connection(guard, artifacts, pending.connect())
-            .await
-        {
-            if error.kind() == io::ErrorKind::Interrupted {
-                tokio::task::yield_now().await;
-                continue;
-            }
-            if matches!(
-                error.kind(),
-                io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-            ) || matches!(error.raw_os_error(), Some(232 | 233))
-            {
-                let _ = pending.disconnect();
-                tokio::task::yield_now().await;
-                continue;
-            }
-            return Err(error);
-        }
-        // Keep an unconnected instance alive while the serial owner serves or scans.
-        // This also preserves the endpoint namespace continuously between requests.
-        let next = ai_file_search_platform::create_private_pipe(&endpoint, false)?;
-        let connected = std::mem::replace(&mut pending, next);
-        if matches!(
-            handle_managed_connection(guard, connected, identity, artifacts, &mut session).await,
-            Ok(StreamStatus::ShutdownRequested)
-        ) {
-            return Ok(());
-        }
-    }
-}
-
-#[cfg(unix)]
-async fn serve_managed_ipc(
-    guard: &mut IndexWriterGuard,
-    identity: &ServiceState,
-    artifacts: &[PathBuf],
+    artifacts: Vec<PathBuf>,
     state_path: &Path,
     scope: Option<AutoScope>,
 ) -> io::Result<()> {
-    let (endpoint_guard, listener) =
+    #[cfg(windows)]
+    let mut listener = {
+        let _ = state_path;
+        managed_ipc::PipeListener::bind(&identity.endpoint)?
+    };
+    #[cfg(unix)]
+    let (endpoint_guard, mut listener) =
         unix_endpoint::EndpointGuard::bind(Path::new(&identity.endpoint), state_path).await?;
-    let mut runtime_artifacts = artifacts.to_vec();
-    runtime_artifacts.extend(endpoint_guard.artifact_paths());
-    let mut session = ManagedSession::new(identity.auto_refresh_seconds, scope);
-    loop {
-        let (stream, _) = session
-            .next_connection(
-                guard,
-                &runtime_artifacts,
-                accept_with_retry(|| listener.accept()),
-            )
-            .await?;
-        if matches!(
-            handle_managed_connection(guard, stream, identity, &runtime_artifacts, &mut session)
-                .await,
-            Ok(StreamStatus::ShutdownRequested)
-        ) {
-            return Ok(());
-        }
-    }
+    #[cfg(unix)]
+    let artifacts = {
+        let mut artifacts = artifacts;
+        artifacts.extend(endpoint_guard.artifact_paths());
+        artifacts
+    };
+    let session = ManagedSession::new(guard, artifacts, identity.auto_refresh_seconds, scope);
+    managed_ipc::serve(identity, session, &mut listener).await
 }
 
 #[cfg(any(unix, test))]
@@ -1017,7 +930,13 @@ fn handle_json_request_with_guard(
     runtime_artifacts: &[PathBuf],
 ) -> HandlerOutcome {
     match Request::from_json_line(line) {
-        Ok(request) => dispatch(index_path, &request, guard, runtime_artifacts, None),
+        Ok(request) => match ScanMethod::parse(&request.method) {
+            Some(method) => HandlerOutcome {
+                response: method.run(index_path, &request, guard, runtime_artifacts),
+                shutdown_requested: false,
+            },
+            None => dispatch(index_path, &request, None),
+        },
         Err(error) => invalid_request(&error),
     }
 }
@@ -1029,12 +948,42 @@ fn invalid_request(error: &serde_json::Error) -> HandlerOutcome {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanMethod {
+    Status,
+    Refresh,
+    Paths,
+}
+
+impl ScanMethod {
+    fn parse(method: &str) -> Option<Self> {
+        match method {
+            "index_status" => Some(Self::Status),
+            "refresh" | "reindex" => Some(Self::Refresh),
+            "refresh_paths" => Some(Self::Paths),
+            _ => None,
+        }
+    }
+
+    fn run(
+        self,
+        index_path: &Path,
+        request: &Request,
+        guard: Option<&mut IndexWriterGuard>,
+        artifacts: &[PathBuf],
+    ) -> Response {
+        match self {
+            Self::Status => index_status(index_path, request, artifacts),
+            Self::Refresh => refresh(index_path, request, guard, artifacts),
+            Self::Paths => incremental::refresh_paths(index_path, request, guard, artifacts),
+        }
+    }
+}
+
 fn dispatch(
     index_path: &Path,
     request: &Request,
-    guard: Option<&mut IndexWriterGuard>,
-    runtime_artifacts: &[PathBuf],
-    mut session: Option<&mut ManagedSession>,
+    session: Option<&mut ManagedSession>,
 ) -> HandlerOutcome {
     let id = request.id;
     let response = match request.method.as_str() {
@@ -1049,24 +998,7 @@ fn dispatch(
         ),
         "shutdown" => Response::success(id, json!({"status":"shutting_down"})),
         "search" | "stats" => {
-            QueryCache::answer(index_path, request, session.map(|s| &mut s.cache))
-        }
-        "index_status" | "refresh" | "reindex" => {
-            // Free the hot snapshot before opening a full scan's inputs.
-            if let Some(state) = session.as_mut() {
-                state.cache.clear();
-            }
-            if request.method == "index_status" {
-                index_status(index_path, request, runtime_artifacts)
-            } else {
-                let reply = refresh(index_path, request, guard, runtime_artifacts);
-                if reply.error.is_none()
-                    && let Some(state) = session
-                {
-                    state.scheduler.manual_success();
-                }
-                reply
-            }
+            QueryCache::answer(index_path, request, session.map(|state| &mut state.cache))
         }
         method => Response::error(id, format!("unknown method: {method}")),
     };
@@ -1108,6 +1040,10 @@ fn method_catalog(id: u64) -> Response {
                         "root": "optional string; must match stored root",
                         "exclude_names": "optional string array",
                     },
+                },
+                {
+                    "name": "refresh_paths",
+                    "params": {"paths": ["relative/file"]},
                 },
                 {
                     "name": "reindex",
@@ -1184,6 +1120,14 @@ fn publish_comparison<'guard>(
     } = comparison;
     let scanned_files = files.len();
     if !save_only_if_changed || summary.has_changes() {
+        if summary.has_changes()
+            && store
+                .try_publish_scan(&root, &files)
+                .map_err(|error| format!("index save failed: {error}"))?
+        {
+            store.replace_all(files);
+            return Ok((scanned_files, summary));
+        }
         store.set_root_path(&root);
         store.replace_all(files);
         save(store).map_err(|error| format!("index save failed: {error}"))?;

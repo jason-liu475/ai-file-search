@@ -340,7 +340,8 @@ impl FileIndexStore {
         };
         let mut reader = BufReader::new(file);
         if binary::detect(reader.fill_buf()?)? {
-            let mut index = BinaryIndex::from_file(reader.into_inner())?;
+            let journaled = reader.fill_buf()?.starts_with(binary::JOURNALED);
+            let mut index = BinaryIndex::from_file(reader.into_inner(), journaled)?;
             let files = index.read_all()?;
             let (root_path, scan_policy) = index.into_scope();
             return Ok(Self {
@@ -553,7 +554,8 @@ impl FileIndexStore {
 /// ```
 pub struct FileIndexWriter<'a> {
     store: FileIndexStore,
-    _guard: &'a mut IndexWriterGuard,
+    guard: &'a mut IndexWriterGuard,
+    pristine: bool,
 }
 
 impl<'a> FileIndexWriter<'a> {
@@ -562,7 +564,8 @@ impl<'a> FileIndexWriter<'a> {
     pub fn new(guard: &'a mut IndexWriterGuard) -> Self {
         Self {
             store: FileIndexStore::new(guard.index_path()),
-            _guard: guard,
+            guard,
+            pristine: false,
         }
     }
 
@@ -574,11 +577,13 @@ impl<'a> FileIndexWriter<'a> {
     pub fn open(guard: &'a mut IndexWriterGuard) -> io::Result<Self> {
         Ok(Self {
             store: FileIndexStore::open(guard.index_path())?,
-            _guard: guard,
+            guard,
+            pristine: true,
         })
     }
 
     pub fn upsert_file(&mut self, file: IndexedFile) {
+        self.pristine = false;
         if let SnapshotFiles::Ordered(files) = &mut self.store.files {
             if files
                 .last()
@@ -596,10 +601,12 @@ impl<'a> FileIndexWriter<'a> {
     }
 
     pub fn replace_all(&mut self, files: Vec<IndexedFile>) {
+        self.pristine = false;
         self.store.files = SnapshotFiles::Ordered(ordered_files(files));
     }
 
     pub fn remove_path(&mut self, path: &PathId) {
+        self.pristine = false;
         if let SnapshotFiles::Ordered(files) = &mut self.store.files {
             let Ok(index) = files.binary_search_by(|file| {
                 file.relative_path.as_normalized().cmp(path.as_normalized())
@@ -615,16 +622,37 @@ impl<'a> FileIndexWriter<'a> {
     }
 
     pub fn set_root_path(&mut self, root_path: impl AsRef<Path>) {
+        self.pristine = false;
         self.store.root_path = Some(root_path.as_ref().to_path_buf());
     }
 
     pub fn set_scan_policy(&mut self, options: ScanOptions) {
+        self.pristine = false;
         self.store.scan_policy = Some(options);
     }
 
     /// Selects the opt-in binary format. Reopened writers preserve it on refresh.
     pub fn use_binary_format(&mut self) {
+        self.pristine = false;
         self.store.binary = true;
+    }
+
+    /// Publishes a small sorted scan delta if this writer still holds the
+    /// original binary snapshot. False means the caller should save normally.
+    ///
+    /// # Errors
+    /// Propagates validation or publication failures. Do not retry with a
+    /// full save on error; reopen before determining the active generation.
+    pub fn try_publish_scan(&mut self, root: &Path, files: &[IndexedFile]) -> io::Result<bool> {
+        if !self.pristine
+            || !self.store.binary
+            || self.root_path() != Some(root)
+            || !files.is_sorted_by(|a, b| compare_paths(a, b).is_lt())
+        {
+            return Ok(false);
+        }
+        self.pristine = false;
+        BinaryIndex::append_scan(self.guard, &self.store, files)
     }
 
     /// Streams, flushes, syncs, and closes a unique adjacent temporary snapshot

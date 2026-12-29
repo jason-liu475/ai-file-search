@@ -5,7 +5,7 @@ use std::process::{Command, Output};
 use ai_file_search_cli::run;
 use ai_file_search_indexer::FileIndexStore;
 
-const USAGE: &str = "usage: ai-file-search <search <root> <query> [--exclude-name <name>...]|index <root> <index-file> [--exclude-name <name>...] [--binary]|refresh <root> <index-file> [--exclude-name <name>...]|status <root> <index-file> [--exclude-name <name>...] [--json]|stats <index-file> [--json]|query <index-file> <query> [--json]|bench <root> <query> [--exclude-name <name>...]|fixture <root> <count>>\n";
+const USAGE: &str = "usage: ai-file-search <search <root> <query> [--exclude-name <name>...]|index <root> <index-file> [--exclude-name <name>...] [--binary]|refresh <root> <index-file> [--exclude-name <name>...]|refresh-paths <index-file> <path>... [--json]|status <root> <index-file> [--exclude-name <name>...] [--json]|stats <index-file> [--json]|query <index-file> <query> [--json]|bench <root> <query> [--exclude-name <name>...]|fixture <root> <count>>\n";
 
 #[test]
 fn search_command_prints_matching_relative_paths() {
@@ -116,6 +116,27 @@ fn exclude_name_requires_a_value() {
     assert_eq!(result.exit_code, 2);
     assert_eq!(result.stdout, "");
     assert_eq!(result.stderr, USAGE);
+}
+
+#[test]
+fn refresh_paths_reads_only_requested_files_then_full_refresh_reconciles() {
+    let fixture = TestDir::new("partial-cli");
+    fixture.write_file("data/original", "old");
+    fixture.stdout(&["index", "data", "idx", "--binary"]);
+    fixture.remove_file("data/original");
+    fixture.write_file("data/new", "newer");
+    fixture.write_file("data/unreported", "extra");
+    assert_eq!(
+        fixture.stdout(&["refresh-paths", "idx", "original", "new", "new", "--json"]),
+        "{\"scanned_files\":2,\"added\":1,\"updated\":0,\"removed\":1,\"unchanged\":0}\n"
+    );
+    assert_eq!(fixture.stdout(&["query", "idx", ""]), "new\n");
+    let before = fs::read(fixture.path().join("idx")).unwrap();
+    fixture.stdout(&["refresh", "data", "idx"]);
+    assert_eq!(fixture.stdout(&["query", "idx", ""]), "new\nunreported\n");
+    let after = fs::read(fixture.path().join("idx")).unwrap();
+    assert!(after.len() > before.len());
+    assert_eq!(&after[12288..before.len()], &before[12288..]);
 }
 
 #[test]
